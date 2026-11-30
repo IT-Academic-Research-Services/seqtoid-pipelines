@@ -9400,10 +9400,10 @@ pub(crate) async fn run_host_filter(
         fastp_qc(config.clone(), paired, ercc_bt2_out_stream).await?;
     cleanup_tasks.extend(qc_cleanup_tasks);
 
-    // Split for Kallisto and Bowtie2
+    // Split for Kallisto and Bowtie2 AND a check file
     let (kallisto_streams, kallisto_done) = fanout_to_channels(
         qc_fastp_out_stream,
-        2,
+        3,
         "kallisto_split",
         &config,
         StreamDataType::JustBytes,
@@ -9424,6 +9424,24 @@ pub(crate) async fn run_host_filter(
             .next()
             .ok_or(PipelineError::EmptyStream)?,
     );
+
+
+    let pre_kallisto_fileout_stream = ReceiverStream::new(
+        kallisto_streams_iter
+            .next()
+            .ok_or(PipelineError::EmptyStream)?,
+    );
+
+    let pre_kallisto_path = out_dir.join("pre_kallisto.fastq");
+
+    let pre_kallisto_write_task = write_parse_output_to_file(
+        &pre_kallisto_path,
+        pre_kallisto_fileout_stream,
+        Some(config.base_buffer_size * 4),
+    )
+        .await?;
+
+
 
     let (
         kallisto_ercc_tx,
@@ -9476,6 +9494,7 @@ pub(crate) async fn run_host_filter(
 
     // because the stream is forced to checkpoint by hisat2, we can await the kallisto receiver from the fanout here
     kallisto_done.await?;
+    pre_kallisto_write_task.await??;
 
     // Host bt2 fanout is done (its fastq branch fed into hisat2)
     for rx in host_bt2_cleanup_receivers {
