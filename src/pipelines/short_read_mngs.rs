@@ -1609,9 +1609,9 @@ async fn fastp_qc(
         .option("--length_required", "35")
         .option("--qualified_quality_phred", "17")
         .option("--unqualified_percent_limit", "15")
-        .option("--n_base_limit", "15")
-        .option("--complexity_threshold", "60");
-    // .flag("--sdust_complexity_filter");
+        .option("--n_base_limit", "15");
+    // Complexity filtering is performed by the shared sDUST stage below,
+    // not by fastp's adjacent-base-change complexity metric.
 
     if let Some(adapter_fasta) = &config.args.adapter_fasta {
         let cwd = std::env::current_dir()?;
@@ -9400,10 +9400,34 @@ pub(crate) async fn run_host_filter(
         fastp_qc(config.clone(), paired, ercc_bt2_out_stream).await?;
     cleanup_tasks.extend(qc_cleanup_tasks);
 
-    // Split for Kallisto and Bowtie2 AND a check file
+    // Shared, ordered Bytes -> Bytes sDUST stage. Keep the implementation
+    // in utils::sdust so long-read QC can use the same stage independently.
+    // Reuse the existing fastp resource ceiling, capped at the tested 32 workers.
+    let sdust_workers = config.thread_allocation(FASTP_TAG, None).clamp(1, 32);
+    info!(
+        "Starting sDUST: workers={}, batch=64 MiB, paired={}, T=20, W=64, complexity_threshold=60",
+        sdust_workers, paired
+    );
+    let (qc_fastp_out_stream, sdust_task) = crate::utils::sdust::sdust_filter_bytes(
+        qc_fastp_out_stream.into_inner(),
+        crate::utils::sdust::SdustStreamOptions {
+            paired,
+            workers: sdust_workers,
+            batch_bytes: 64 * 1024 * 1024,
+            max_record_bytes: 1024 * 1024,
+            output_capacity: 2,
+        },
+    )?;
+    // Preserve the pre-sDUST count for reconciliation; downstream QC reporting
+    // receives the post-sDUST count under its existing receiver name.
+    let fastp_only_count_result_rx = qc_count_result_rx;
+    let (sdust_count_tx, qc_count_result_rx) =
+        oneshot::channel::<Result<u64, anyhow::Error>>();
+
+    // Split the filtered stream for Kallisto and Bowtie2.
     let (kallisto_streams, kallisto_done) = fanout_to_channels(
         qc_fastp_out_stream,
-        3,
+        2,
         "kallisto_split",
         &config,
         StreamDataType::JustBytes,
@@ -9424,23 +9448,6 @@ pub(crate) async fn run_host_filter(
             .next()
             .ok_or(PipelineError::EmptyStream)?,
     );
-
-
-    let pre_kallisto_fileout_stream = ReceiverStream::new(
-        kallisto_streams_iter
-            .next()
-            .ok_or(PipelineError::EmptyStream)?,
-    );
-
-    let pre_kallisto_path = out_dir.join("pre_kallisto.fastq");
-
-    let pre_kallisto_write_task = write_parse_output_to_file(
-        &pre_kallisto_path,
-        pre_kallisto_fileout_stream,
-        Some(config.base_buffer_size * 4),
-    )
-        .await?;
-
 
 
     let (
@@ -9494,7 +9501,30 @@ pub(crate) async fn run_host_filter(
 
     // because the stream is forced to checkpoint by hisat2, we can await the kallisto receiver from the fanout here
     kallisto_done.await?;
-    pre_kallisto_write_task.await??;
+    // Host Bowtie2 has consumed its input by this checkpoint. Await sDUST
+    // before accepting EOF as success or starting downstream classification.
+    let sdust_stats = sdust_task.await
+        .map_err(|e| anyhow!("sDUST task failed: {}", e))??;
+    let fastp_only_reads = fastp_only_count_result_rx.await
+        .map_err(|e| anyhow!("Pre-sDUST fastp count receiver failed: {}", e))??;
+    if fastp_only_reads != sdust_stats.input_reads {
+        return Err(PipelineError::Other(anyhow!(
+            "sDUST input count mismatch: fastp counter={}, sDUST={}",
+            fastp_only_reads, sdust_stats.input_reads
+        )));
+    }
+    info!(
+        "sDUST complete: input_fragments={}, kept_fragments={}, rejected_fragments={}, input_reads={}, kept_reads={}, input_bases={}, kept_bases={}",
+        sdust_stats.input_fragments,
+        sdust_stats.kept_fragments,
+        sdust_stats.rejected_fragments,
+        sdust_stats.input_reads,
+        sdust_stats.kept_reads,
+        sdust_stats.input_bases,
+        sdust_stats.kept_bases
+    );
+    sdust_count_tx.send(Ok(sdust_stats.kept_reads))
+        .map_err(|_| anyhow!("Post-sDUST QC count receiver dropped"))?;
 
     // Host bt2 fanout is done (its fastq branch fed into hisat2)
     for rx in host_bt2_cleanup_receivers {
@@ -12174,7 +12204,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
 
         let qc_fastp_read_count = match qc_count_result_rx.await {
             Ok(Ok(count)) => {
-                info!("Received fastp read count: {}", count);
+                info!("Received post-sDUST QC read count: {}", count);
                 count
             }
             Ok(Err(e)) => {
