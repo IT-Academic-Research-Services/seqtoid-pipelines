@@ -24,6 +24,8 @@ use std::rc::Rc;
 use anyhow::{anyhow, Result};
 
 #[link(name = "seqtoid_sdust", kind = "static")]
+#[cfg_attr(target_os = "macos", link(name = "c++", kind = "dylib"))]
+#[cfg_attr(target_os = "linux", link(name = "stdc++", kind = "dylib"))]
 unsafe extern "C" {
     fn seqtoid_sdust_create() -> *mut c_void;
 
