@@ -14,6 +14,13 @@ pub enum TargetType {
     Bacterial,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum,  Default)]
+pub enum LibraryType {
+    #[default]
+    DNA,
+    RNA,
+}
+
 #[derive(Parser, Debug, Clone, Default)]
 #[command(name = "myapp", version = "1.0")]
 pub struct Arguments {
@@ -78,8 +85,14 @@ pub struct Arguments {
     #[arg(short = 'a', long)]  // For host removal
     pub host_sequence : Option<String>,
 
+    #[arg(long)]  // For human removal
+    pub human_sequence : Option<String>,
+
     #[arg(long, help = "Optional path to pre-built minimap2 index for host reference (e.g., hg38.mmi)")]
-    pub host_index: Option<String>,
+    pub host_mm2_index: Option<String>,
+
+    #[arg(long, help = "Optional path to pre-built minimap2 index for human reference (e.g., hg38.mmi)")]
+    pub human_mm2_index: Option<String>,
 
     #[arg(short = 't', long)] // For target aligning
     pub target_sequence : Option<String>,
@@ -120,7 +133,7 @@ pub struct Arguments {
     #[arg(long, default_value_t = 0.0006)] // assumes about 20 mutations between 2 random samples
     pub bcftools_call_theta: f64,  // (this is an overestimate to increase sensitivity)
 
-    #[arg(long, default_value = "artic_v3_primers.bed")]
+    #[arg(long)]
     pub primer_bed_path : Option<String>,
 
     #[arg(long, default_value = "ercc.bowtie2.tar")]
@@ -215,7 +228,7 @@ pub struct Arguments {
 
     #[arg(long, default_value = "nt_info.tab")]
     pub nt_info_tab: Option<String>,
-    
+
     #[arg(long, default_value = "nt_split")]
     pub nt_split_dir: String,
 
@@ -243,5 +256,75 @@ pub struct Arguments {
 
     #[arg(long, default_value_t = false)]
     pub no_version_check: bool,
+
+    #[arg(long = "library_type", default_value = "dna", value_enum)]
+    pub library_type: LibraryType,
+
+    #[arg(
+        long = "guppy-basecaller-setting",
+        default_value = "hac",
+        help = "Guppy basecaller setting. 'super' uses Flye --nano-hq; all other values use --nano-raw."
+    )]
+    pub guppy_basecaller_setting: String,
+
+    #[arg(
+        long = "polishing-iterations",
+        default_value_t = 1,
+        help = "Number of Flye polishing iterations."
+    )]
+    pub polishing_iterations: usize,
+
+    /// AMR input mode.
+    ///
+    /// raw:
+    ///   Input FASTQs require host filtering.
+    ///
+    /// filtered:
+    ///   Input is assumed to have already passed the host-filtering stage.
+    #[arg(
+    long = "amr-input-mode",
+    default_value = "raw",
+    value_parser = ["raw", "filtered"]
+    )]
+    pub amr_input_mode: String,
+
+    #[arg(long = "amr-pre-dedup-file1", help = "Filtered AMR mode: host-filtered/pre-dedup R1 FASTQ used for duplicate re-expansion")]
+    pub amr_pre_dedup_file1: Option<String>,
+
+    #[arg(long = "amr-pre-dedup-file2", help = "Filtered AMR mode: optional host-filtered/pre-dedup R2 FASTQ used for duplicate re-expansion")]
+    pub amr_pre_dedup_file2: Option<String>,
+
+    #[arg(long = "amr-duplicate-clusters", help = "Filtered AMR mode: CZ ID clusters.csv mapping representative read id to read id")]
+    pub amr_duplicate_clusters: Option<String>,
+
+    #[arg(
+        long = "amr-filtered-contigs",
+        help = "Filtered AMR mode: contigs FASTA corresponding to the supplied filtered sample"
+    )]
+    pub amr_filtered_contigs: Option<String>,
+
+    /// Root of a prepared local RGI database; must contain localDB/.
+    #[arg(
+        long = "amr-rgi-db",
+        help = "AMR: prepared RGI database root containing localDB/"
+    )]
+    pub amr_rgi_db: Option<String>,
+
+
+    #[arg(
+        long = "amr-kma-db",
+        help = "AMR: KMA CARD reference database prefix"
+    )]
+    pub amr_kma_db: Option<String>,
+
+    #[arg(
+        long = "amr-card-json",
+        help = "AMR: path to the CARD card.json model metadata database"
+    )]
+    pub amr_card_json: Option<String>,
+
+    #[arg(long = "amr-card-ontology", help = "AMR reporting: CARD ontology.json containing highLevelDrugClasses (not card.json)")]
+    pub amr_card_ontology: Option<String>,
+    
 
 }
