@@ -10,4 +10,16 @@ fn main() {
         .file("vendor/sdust/sdust.cpp")
         .file("src/native/sdust_bridge.cpp")
         .compile("seqtoid_sdust");
+
+    // Explicit runtime linkage for the two supported build targets.
+    // Keep these directives after the native archive compilation.
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => {
+            println!("cargo:rustc-link-lib=dylib=c++");
+        }
+        Ok("linux") => {
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+        }
+        _ => {}
+    }
 }
