@@ -249,105 +249,6 @@ install_s5cmd() {
 
 
 # ============================================================
-# Flye
-# ============================================================
-#
-# Pin the launch-node Flye installation to a known release. Flye is
-# built from the upstream source release and installed as a stable
-# executable under /usr/local/bin, matching the other launch-node tools.
-# The source tree lives under /usr/local/src rather than /opt.
-# ============================================================
-
-install_flye() {
-  local version="2.9.6"
-  local src_root="/usr/local/src"
-  local install_root="${src_root}/flye-${version}"
-  local archive_root="${src_root}/flye-${version}.archive"
-  local archive="${src_root}/flye-${version}.tar.gz"
-  local url="https://github.com/mikolmogorov/Flye/archive/refs/tags/${version}.tar.gz"
-  local binary="${install_root}/bin/flye"
-  local wrapper="/usr/local/bin/flye"
-
-  if [ -x "$wrapper" ]; then
-    if "$wrapper" --version 2>/dev/null | grep -q "${version}"; then
-      log "Flye ${version} already installed: $wrapper"
-      return 0
-    fi
-  fi
-
-  log "Installing Flye ${version} from source"
-
-  mkdir -p "$src_root"
-  rm -rf "$archive_root" "$install_root"
-  rm -f "$archive"
-
-  if ! curl \
-      -fL \
-      --retry 5 \
-      --retry-delay 2 \
-      --connect-timeout 15 \
-      -o "$archive" \
-      "$url"; then
-    log "ERROR: failed to download Flye ${version}"
-    rm -f "$archive"
-    return 1
-  fi
-
-  mkdir -p "$archive_root"
-
-  if ! tar -xzf "$archive" -C "$archive_root"; then
-    log "ERROR: failed to extract Flye ${version}"
-    rm -rf "$archive_root" "$archive"
-    return 1
-  fi
-
-  if [ ! -d "$archive_root/Flye-${version}" ]; then
-    log "ERROR: expected Flye source directory was not created"
-    rm -rf "$archive_root" "$archive"
-    return 1
-  fi
-
-  mv "$archive_root/Flye-${version}" "$install_root"
-  rm -rf "$archive_root" "$archive"
-
-  if ! (
-    cd "$install_root" && make
-  ); then
-    log "ERROR: Flye ${version} build failed"
-    rm -rf "$install_root"
-    return 1
-  fi
-
-  if [ ! -x "$binary" ]; then
-    log "ERROR: Flye ${version} build did not produce $binary"
-    rm -rf "$install_root"
-    return 1
-  fi
-
-  # bin/flye is a Python launcher, not a self-contained executable. It
-  # imports the Flye package from the source tree, so do not symlink the
-  # launcher itself into /usr/local/bin. Keep the complete source tree in
-  # place and install a small wrapper that supplies the package root.
-  cat > "$wrapper" << EOF
-#!/bin/bash
-set -euo pipefail
-export PYTHONPATH="${install_root}\${PYTHONPATH:+:\$PYTHONPATH}"
-exec python3 "${install_root}/bin/flye" "\$@"
-EOF
-  chmod 0755 "$wrapper"
-
-  if ! "$wrapper" --version; then
-    log "ERROR: Flye installation verification failed"
-    rm -f "$wrapper"
-    return 1
-  fi
-
-  log "Flye installed: $($wrapper --version)"
-  return 0
-}
-
-
-# ============================================================
 # /scratch helper
 # ============================================================
 #
@@ -542,7 +443,13 @@ if ! blkid "$RAID" 2>/dev/null \
       | awk '/Raid Devices/ {print $4}'
   )
 
-  N="${N:-4}"
+  if ! [[ "$N" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: unable to determine RAID device count for $RAID"
+    mdadm --detail "$RAID" || true
+    exit 1
+  fi
+
+  echo "RAID stripe width: $N devices"
 
   echo "mkfs.xfs -f -L scratch -d su=256k,sw=$N -l size=128m $RAID"
 
@@ -978,14 +885,6 @@ fi
 if ! install_s5cmd; then
 
   log "ERROR: s5cmd installation failed"
-
-  exit 1
-fi
-
-
-if ! install_flye; then
-
-  log "ERROR: Flye installation failed"
 
   exit 1
 fi
