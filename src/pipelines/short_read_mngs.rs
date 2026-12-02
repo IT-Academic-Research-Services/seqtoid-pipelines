@@ -5535,6 +5535,18 @@ async fn process_assembly(
     let temp_files: Vec<NamedTempFile> = Vec::new();
 
     let est_temp_bytes = config.input_size + MAX_SPADES_WORK_DIR;
+    // Do not rely on callers or unrelated writers to create this directory.
+    // Both normal outputs and assembly-failure placeholders require it.
+    tokio::fs::create_dir_all(assembly_out_dir)
+        .await
+        .map_err(|e| {
+            PipelineError::IOError(format!(
+                "Failed to create assembly output directory {}: {}",
+                assembly_out_dir.display(),
+                e
+            ))
+        })?;
+
 
     let temp_dir = choose_temp_dir(
         est_temp_bytes,
@@ -10964,6 +10976,18 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
     cleanup_receivers.append(&mut annot_rxs);
 
     let assembly_dir = out_dir.join("assembly");
+
+    // Create before starting any writer targeting assembly/, including
+    // unique_unidentified.fa and the later SPAdes stdout log.
+    tokio::fs::create_dir_all(&assembly_dir)
+        .await
+        .map_err(|e| {
+            PipelineError::IOError(format!(
+                "Failed to create assembly output directory {}: {}",
+                assembly_dir.display(),
+                e
+            ))
+        })?;
 
     let annotated_path = out_dir.join("annotated_merged.fa");
     let unidentified_path = out_dir.join("unidentified.fa");
