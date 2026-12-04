@@ -23,7 +23,7 @@ use crate::pipelines::short_read_mngs::{
     HostFilterCompletion,
 };
 use crate::utils::command::spades::SpadesConfig;
-use crate::utils::command::rgi::RgiConfig;
+use crate::utils::command::rgi::{rgi_command, RgiConfig};
 use crate::utils::command::generate_cli;
 use crate::utils::fastx::{parse_byte_stream_to_fastq, read_fasta, read_fastq, write_fasta_stream_to_file, SequenceRecord};
 use crate::utils::file::{resolve_existing_input_path, validate_file_inputs, write_count_file};
@@ -130,18 +130,106 @@ async fn resolve_amr_rgi_root(config: &RunConfig) -> Result<PathBuf, PipelineErr
     Ok(local_db.parent().unwrap().to_path_buf())
 }
 
+/// Inventory a database tree, dereferencing links without retaining links to
+/// shared files. Reject directory cycles and special files explicitly.
+async fn rgi_database_inventory(
+    source: &std::path::Path,
+) -> anyhow::Result<(Vec<(PathBuf, PathBuf, bool)>, u64)> {
+    let mut entries = Vec::new();
+    let mut bytes = 0u64;
+    let mut pending = vec![(source.to_path_buf(), PathBuf::new(), Vec::<PathBuf>::new())];
+    while let Some((path, relative, mut ancestors)) = pending.pop() {
+        let resolved = tokio::fs::canonicalize(&path).await
+            .map_err(|e| anyhow!("RGI database resolve {}: {}", path.display(), e))?;
+        let metadata = tokio::fs::metadata(&resolved).await?;
+        if metadata.is_dir() {
+            if ancestors.contains(&resolved) {
+                return Err(anyhow!("Directory cycle in RGI database: {}", path.display()));
+            }
+            ancestors.push(resolved.clone());
+            entries.push((resolved.clone(), relative.clone(), true));
+            let mut children = tokio::fs::read_dir(&resolved).await?;
+            while let Some(child) = children.next_entry().await? {
+                pending.push((child.path(), relative.join(child.file_name()), ancestors.clone()));
+            }
+        } else if metadata.is_file() {
+            bytes = bytes.saturating_add(metadata.len());
+            entries.push((resolved, relative, false));
+        } else {
+            return Err(anyhow!("Unsupported RGI database entry: {}", path.display()));
+        }
+    }
+    Ok((entries, bytes))
+}
+
+/// Make a genuinely private writable tree, including when source files are
+/// read-only or symlinked. Never hard-link files or preserve source permissions.
+async fn copy_private_rgi_database(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (entries, bytes) = rgi_database_inventory(source).await?;
+    // Refuse an existing destination, especially a shared-database symlink.
+    tokio::fs::create_dir(destination).await?;
+    tokio::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o700)).await?;
+    for (source, relative, directory) in entries {
+        let target = destination.join(relative);
+        if directory {
+            tokio::fs::create_dir_all(&target).await?;
+            tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).await?;
+        } else {
+            if let Some(parent) = target.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            // Stream into a new inode; source permissions are not copied.
+            let mut reader = tokio::fs::File::open(&source).await?;
+            let mut writer = tokio::fs::OpenOptions::new()
+                .write(true).create_new(true).open(&target).await?;
+            tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).await?;
+            tokio::io::copy(&mut reader, &mut writer).await
+                .map_err(|e| anyhow!("RGI database copy {} -> {}: {}", source.display(), target.display(), e))?;
+        }
+    }
+    info!("[AMR] private writable RGI localDB: {} ({} source bytes)", destination.display(), bytes);
+    Ok(())
+}
+
 /// AMR-only launcher:
 /// stderr goes directly to a durable file, so it cannot fill a pipe.
 /// The returned completed task preserves the callers' existing join contract.
 async fn spawn_amr_rgi(
+    config: &RunConfig,
     root: &std::path::Path,
+    work_path: &std::path::Path,
     args: Vec<String>,
     stderr_log: PathBuf,
 ) -> anyhow::Result<(tokio::process::Child, JoinHandle<anyhow::Result<()>>)> {
+    // --local needs cwd/localDB, while kmer_query writes intermediate FASTAs
+    // into cwd regardless of the absolute output prefix. Isolate each stage.
+    let local_db = tokio::fs::canonicalize(root.join("localDB")).await?;
+    let local_link = work_path.join("localDB");
+    if args.first().map(String::as_str) == Some("main") {
+        // main builds proteindb.fsa and alignment indexes inside localDB.
+        // The stage TempDir owns this copy through downstream consumption.
+        copy_private_rgi_database(&local_db, &local_link).await?;
+    } else {
+        match tokio::fs::symlink_metadata(&local_link).await {
+            Ok(_) => {
+                if tokio::fs::canonicalize(&local_link).await? != local_db {
+                    return Err(anyhow!("Unexpected localDB in RGI scratch {}", work_path.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tokio::fs::symlink(&local_db, &local_link).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     let stderr_file = tokio::fs::File::create(&stderr_log).await?.into_std().await;
-    let child = tokio::process::Command::new(RGI_TAG)
+    let child = rgi_command(config)?
         .args(args)
-        .current_dir(root)
+        .current_dir(work_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::from(stderr_file))
@@ -285,7 +373,9 @@ async fn run_rgi_bwt_kma(
     );
 
     let (mut child, stderr_task) = spawn_amr_rgi(
+        &config,
         rgi_db_root,
+        &work_path,
         args,
         stderr_log_path.clone(),
     )
@@ -547,8 +637,13 @@ async fn run_rgi_main(
         )));
     }
 
+    // Include the full private database copy and headroom for generated indexes,
+    // rather than choosing scratch based only on the tiny contig input.
+    let (_, database_bytes) = rgi_database_inventory(&rgi_db_root.join("localDB"))
+        .await.map_err(PipelineError::Other)?;
     let work_dir = crate::utils::file::choose_temp_dir(
-        metadata.len().saturating_mul(4).max(1),
+        metadata.len().saturating_mul(4)
+            .saturating_add(database_bytes.saturating_mul(4)).max(1),
         &config.ram_temp_dir,
         &config.args.nvme_scratch,
         4,
@@ -613,7 +708,8 @@ async fn run_rgi_main(
         );
 
         let (mut child, stderr_task) = spawn_amr_rgi(
-            rgi_db_root, args, stderr_log_path.clone(),
+            &config,
+            rgi_db_root, &work_path, args, stderr_log_path.clone(),
         ).await.map_err(|e| PipelineError::ToolExecution {
             tool: RGI_TAG.to_string(),
             error: format!("RunRgiMain spawn failed: {}", e),
@@ -928,7 +1024,9 @@ async fn run_rgi_kmer_bwt(
     );
 
     let (mut child, stderr_task) = spawn_amr_rgi(
+        &config,
         rgi_db_root,
+        &work_path,
         args,
         stderr_log_path.clone(),
     )
@@ -1184,7 +1282,9 @@ async fn run_rgi_kmer_main(
     );
 
     let (mut child, stderr_task) = spawn_amr_rgi(
+        &config,
         rgi_db_root,
+        &work_path,
         args,
         stderr_log_path.clone(),
     )
@@ -2576,6 +2676,9 @@ pub async fn run(
     let out_dir = config.out_dir.clone();
 
     info!("Starting AMR pipeline.");
+    // Validate the isolated launcher even when version checks are disabled.
+    let _ = rgi_command(&config).map_err(|e|
+        PipelineError::InvalidConfig(format!("RGI launcher configuration: {}", e)))?;
     // Fail fast on report-only configuration before expensive analysis starts.
     let report_ontology = config.args.amr_card_ontology.as_deref().ok_or_else(||
         PipelineError::InvalidConfig("--amr-card-ontology is required for AMR reporting (ontology.json, not card.json)".into()))?;
@@ -3772,5 +3875,37 @@ mod tsv_to_sam_tests {
             offset += 4 + len;
         }
         assert_eq!(offset, bytes.len());
+    }
+}
+
+#[cfg(test)]
+mod private_rgi_database_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[tokio::test]
+    async fn private_copy_dereferences_links_and_preserves_shared_files() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("card.json"), b"original").unwrap();
+        std::fs::set_permissions(source.join("card.json"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(source.join("card.json"), source.join("nested/alias.json")).unwrap();
+        let destination = root.path().join("private");
+        copy_private_rgi_database(&source, &destination).await.unwrap();
+        assert!(!std::fs::symlink_metadata(destination.join("nested/alias.json")).unwrap().file_type().is_symlink());
+        std::fs::write(destination.join("card.json"), b"changed").unwrap();
+        std::fs::write(destination.join("nested/alias.json"), b"changed alias").unwrap();
+        std::fs::write(destination.join("proteindb.fsa"), b"generated").unwrap();
+        assert_eq!(std::fs::read(source.join("card.json")).unwrap(), b"original");
+        assert!(!source.join("proteindb.fsa").exists());
+        assert!(copy_private_rgi_database(&source, &destination).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_directory_symlink_cycles() {
+        let root = tempfile::tempdir().unwrap();
+        symlink(root.path(), root.path().join("cycle")).unwrap();
+        assert!(rgi_database_inventory(root.path()).await.is_err());
     }
 }
