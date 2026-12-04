@@ -281,6 +281,14 @@ pub struct Arguments {
     )]
     pub polishing_iterations: usize,
 
+    /// Absolute path to mamba; defaults to $HOME/miniforge3/bin/mamba.
+    #[arg(long = "amr-rgi-mamba", value_name = "PATH")]
+    pub amr_rgi_mamba: Option<std::path::PathBuf>,
+
+    /// RGI environment prefix; defaults to $HOME/miniforge3/envs/rgi.
+    #[arg(long = "amr-rgi-prefix", value_name = "PATH")]
+    pub amr_rgi_prefix: Option<std::path::PathBuf>,
+
     /// AMR input mode.
     ///
     /// raw:

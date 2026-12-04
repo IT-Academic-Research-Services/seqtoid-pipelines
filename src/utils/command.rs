@@ -12,7 +12,7 @@ use crate::config::defs::{
     RunConfig, BCFTOOLS_TAG, BLASTN_TAG, BLASTX_TAG, BOWTIE2_TAG, CZID_DEDUP_TAG, DIAMOND_TAG,
     FASTP_TAG, H5DUMP_TAG, HISAT2_TAG, IVAR_TAG, KALLISTO_TAG, KRAKEN2_TAG, MAFFT_TAG,
     MAKEBLASTDB_TAG, MINIMAP2_TAG, MMSEQS_TAG, MUSCLE_TAG, NUCMER_TAG, PIGZ_TAG, QUAST_TAG,
-    SAMTOOLS_TAG, SEQKIT_TAG, SHOW_COORDS_TAG, SORT_TAG, SPADES_TAG, STAR_TAG, FLYE_TAG, TOOL_VERSIONS,
+    SAMTOOLS_TAG, SEQKIT_TAG, SHOW_COORDS_TAG, SORT_TAG, SPADES_TAG, STAR_TAG, FLYE_TAG, RGI_TAG, TOOL_VERSIONS,
 };
 use crate::utils::streams::spawn_cmd;
 use crate::utils::streams::{read_child_output_to_vec, ChildStream};
@@ -4824,10 +4824,8 @@ pub mod rgi {
         RGI_TAG,
     };
     use crate::utils::command::{
-        version_check,
         ArgGenerator,
     };
-    use crate::utils::streams::ChildStream;
     use anyhow::anyhow;
 
     #[derive(Debug)]
@@ -4933,20 +4931,58 @@ pub mod rgi {
         }
     }
 
+    /// Construct every RGI invocation through the same isolated environment.
+    /// Does not mutate the parent process environment or working directory.
+    pub fn rgi_command(config: &RunConfig) -> anyhow::Result<tokio::process::Command> {
+        use std::path::PathBuf;
+        let default_root = || -> anyhow::Result<PathBuf> {
+            let home = std::env::var_os("HOME")
+                .ok_or_else(|| anyhow!("HOME is unset; supply --amr-rgi-mamba and --amr-rgi-prefix"))?;
+            Ok(PathBuf::from(home).join("miniforge3"))
+        };
+        let mamba = match &config.args.amr_rgi_mamba {
+            Some(path) => path.clone(),
+            None => default_root()?.join("bin/mamba"),
+        };
+        let prefix = match &config.args.amr_rgi_prefix {
+            Some(path) => path.clone(),
+            None => default_root()?.join("envs/rgi"),
+        };
+        // Resolve before callers change the child's working directory.
+        let mamba = std::fs::canonicalize(&mamba)
+            .map_err(|e| anyhow!("Cannot resolve RGI mamba {}: {}", mamba.display(), e))?;
+        let prefix = std::fs::canonicalize(&prefix)
+            .map_err(|e| anyhow!("Cannot resolve RGI environment {}: {}", prefix.display(), e))?;
+        if !mamba.is_file() || !prefix.is_dir() || !prefix.join("bin/rgi").is_file() {
+            return Err(anyhow!("Invalid RGI installation: mamba={}, prefix={} (expected bin/rgi)",
+                mamba.display(), prefix.display()));
+        }
+        let mut command = tokio::process::Command::new(&mamba);
+        command.arg("run").arg("--prefix").arg(&prefix).arg(RGI_TAG);
+        log::debug!("RGI launcher: {} run --prefix {} {}", mamba.display(), prefix.display(), RGI_TAG);
+        Ok(command)
+    }
+
     pub async fn rgi_presence_check(
         config: &RunConfig,
     ) -> anyhow::Result<crate::config::defs::ToolVersion> {
-        version_check(
-            RGI_TAG,
-            vec!["main", "--version"],
-            0,
-            0,
-            ChildStream::Stdout,
-            None,
-            config,
-        )
-            .await
+        let output = rgi_command(config)?
+            .args(["main", "--version"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output().await
+            .map_err(|e| anyhow!("Failed to launch isolated RGI version check: {}", e))?;
+        if !output.status.success() {
+            return Err(anyhow!("Isolated RGI version check exited {}: {}",
+                output.status, String::from_utf8_lossy(&output.stderr)));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let token = stdout.split_whitespace().next()
+            .ok_or_else(|| anyhow!("Empty isolated RGI version output"))?;
+        token.parse::<crate::config::defs::ToolVersion>()
+            .map_err(|e| anyhow!("Invalid isolated RGI version {:?}: {}", token, e))
     }
+
 }
 
 /// Generates the command-line arguments for a given tool.

@@ -23,7 +23,7 @@ use crate::pipelines::short_read_mngs::{
     HostFilterCompletion,
 };
 use crate::utils::command::spades::SpadesConfig;
-use crate::utils::command::rgi::RgiConfig;
+use crate::utils::command::rgi::{rgi_command, RgiConfig};
 use crate::utils::command::generate_cli;
 use crate::utils::fastx::{parse_byte_stream_to_fastq, read_fasta, read_fastq, write_fasta_stream_to_file, SequenceRecord};
 use crate::utils::file::{resolve_existing_input_path, validate_file_inputs, write_count_file};
@@ -134,12 +134,13 @@ async fn resolve_amr_rgi_root(config: &RunConfig) -> Result<PathBuf, PipelineErr
 /// stderr goes directly to a durable file, so it cannot fill a pipe.
 /// The returned completed task preserves the callers' existing join contract.
 async fn spawn_amr_rgi(
+    config: &RunConfig,
     root: &std::path::Path,
     args: Vec<String>,
     stderr_log: PathBuf,
 ) -> anyhow::Result<(tokio::process::Child, JoinHandle<anyhow::Result<()>>)> {
     let stderr_file = tokio::fs::File::create(&stderr_log).await?.into_std().await;
-    let child = tokio::process::Command::new(RGI_TAG)
+    let child = rgi_command(config)?
         .args(args)
         .current_dir(root)
         .stdin(std::process::Stdio::null())
@@ -285,6 +286,7 @@ async fn run_rgi_bwt_kma(
     );
 
     let (mut child, stderr_task) = spawn_amr_rgi(
+        &config,
         rgi_db_root,
         args,
         stderr_log_path.clone(),
@@ -613,6 +615,7 @@ async fn run_rgi_main(
         );
 
         let (mut child, stderr_task) = spawn_amr_rgi(
+            &config,
             rgi_db_root, args, stderr_log_path.clone(),
         ).await.map_err(|e| PipelineError::ToolExecution {
             tool: RGI_TAG.to_string(),
@@ -928,6 +931,7 @@ async fn run_rgi_kmer_bwt(
     );
 
     let (mut child, stderr_task) = spawn_amr_rgi(
+        &config,
         rgi_db_root,
         args,
         stderr_log_path.clone(),
@@ -1184,6 +1188,7 @@ async fn run_rgi_kmer_main(
     );
 
     let (mut child, stderr_task) = spawn_amr_rgi(
+        &config,
         rgi_db_root,
         args,
         stderr_log_path.clone(),
@@ -2576,6 +2581,9 @@ pub async fn run(
     let out_dir = config.out_dir.clone();
 
     info!("Starting AMR pipeline.");
+    // Validate the isolated launcher even when version checks are disabled.
+    let _ = rgi_command(&config).map_err(|e|
+        PipelineError::InvalidConfig(format!("RGI launcher configuration: {}", e)))?;
     // Fail fast on report-only configuration before expensive analysis starts.
     let report_ontology = config.args.amr_card_ontology.as_deref().ok_or_else(||
         PipelineError::InvalidConfig("--amr-card-ontology is required for AMR reporting (ontology.json, not card.json)".into()))?;
