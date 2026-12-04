@@ -2175,7 +2175,7 @@ async fn minimap2_filter(
     let (minimap2_child, minimap2_task, minimap2_err_task) = stream_to_cmd(
         config.clone(),
         input_stream.into_inner(),
-        MINIMAP2_TAG,
+        config.minimap2_executable(),
         minimap2_args,
         StreamDataType::IlluminaFastq, // Assuming interleaved FASTQ
         config.args.verbose,

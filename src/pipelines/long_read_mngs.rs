@@ -472,7 +472,7 @@ async fn minimap2_filter(
     let (minimap2_child, minimap2_task, minimap2_err_task) = stream_to_cmd(
         config.clone(),
         input_stream.into_inner(),
-        MINIMAP2_TAG,
+        config.minimap2_executable(),
         minimap2_args,
         StreamDataType::OntFastq,
         config.args.verbose,
@@ -848,7 +848,7 @@ async fn run_reads_to_contigs(
 
     let (mut minimap2_child, minimap2_err_task) = spawn_cmd(
         config.clone(),
-        MINIMAP2_TAG,
+        config.minimap2_executable(),
         minimap2_args,
         config.args.verbose,
         None,
@@ -5092,7 +5092,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         for rx in nt_cleanup_receivers.drain(..) {
             rx.await??;
         }
-        
+
 
         info!(
         "[run] NT non-host alignment phase complete"

@@ -257,6 +257,13 @@ pub struct Arguments {
     #[arg(long, default_value_t = false)]
     pub no_version_check: bool,
 
+    #[arg(
+        long = "mm2-plus",
+        action,
+        help = "Use mm2-plus instead of vanilla minimap2 for minimap2-compatible alignment steps"
+    )]
+    pub mm2_plus: bool,
+
     #[arg(long = "library_type", default_value = "dna", value_enum)]
     pub library_type: LibraryType,
 
@@ -325,6 +332,6 @@ pub struct Arguments {
 
     #[arg(long = "amr-card-ontology", help = "AMR reporting: CARD ontology.json containing highLevelDrugClasses (not card.json)")]
     pub amr_card_ontology: Option<String>,
-    
+
 
 }

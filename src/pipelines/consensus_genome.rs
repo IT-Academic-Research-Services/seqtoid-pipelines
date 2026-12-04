@@ -276,7 +276,7 @@ async fn align_to_host(
     let (minimap2_child, minimap2_stream_task, minimap2_err_task) = stream_to_cmd(
         config.clone(),
         input_stream.into_inner(), // Convert to Receiver<ParseOutput> for streaming
-        MINIMAP2_TAG,
+        config.minimap2_executable(),
         minimap2_args,
         StreamDataType::JustBytes, // FASTQ bytes
         config.args.verbose,
@@ -573,7 +573,7 @@ async fn process_ercc(
     let (minimap2_child, minimap2_stream_task, minimap2_err_task) = stream_to_cmd(
         config.clone(),
         input_stream.into_inner(),
-        MINIMAP2_TAG,
+        config.minimap2_executable(),
         minimap2_args,
         StreamDataType::JustBytes,
         config.args.verbose,
@@ -882,7 +882,7 @@ async fn filter_with_kraken(
     ) = stream_to_cmd(
         config.clone(),
         input_stream.into_inner(),
-        MINIMAP2_TAG,
+        config.minimap2_executable(),
         minimap2_args,
         StreamDataType::IlluminaFastq,
         config.args.verbose,
@@ -1981,7 +1981,7 @@ async fn align_to_target(
     let (minimap2_child, minimap2_stream_task, minimap2_err_task) = stream_to_cmd(
         config.clone(),
         input_stream.into_inner(), // Convert to Receiver<ParseOutput> for streaming
-        MINIMAP2_TAG,
+        config.minimap2_executable(),
         minimap2_args,
         StreamDataType::JustBytes, // FASTQ bytes, not structured records
         config.args.verbose,
