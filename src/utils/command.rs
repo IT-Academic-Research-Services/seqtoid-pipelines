@@ -368,7 +368,7 @@ pub mod minimap2 {
         version_file: Option<PathBuf>,
     ) -> Result<crate::config::defs::ToolVersion> {
         let version = version_check(
-            MINIMAP2_TAG,
+            config.minimap2_executable(),
             vec!["--version"],
             0,
             0,
@@ -792,7 +792,7 @@ pub mod minimap2 {
                 let (mut child, err_task) =
                     spawn_cmd(
                         Arc::new(config.clone()),
-                        MINIMAP2_TAG,
+                        config.minimap2_executable(),
                         minimap2_args,
                         config.args.verbose,
                         None,
@@ -801,7 +801,7 @@ pub mod minimap2 {
                         .map_err(|e| {
                             PipelineError::ToolExecution {
                                 tool:
-                                MINIMAP2_TAG.to_string(),
+                                config.minimap2_executable().to_string(),
                                 error: e.to_string(),
                             }
                         })?;
@@ -5045,7 +5045,10 @@ pub async fn check_versions(tools: Vec<&str>, out_dir: &PathBuf, config: &RunCon
         async move {
             let version_file = match tool {
                 SPADES_TAG => Some(assembly_dir.join("assembly_version.txt")),
-                MINIMAP2_TAG => Some(out_dir.join("minimap2_version.txt")),
+                MINIMAP2_TAG => Some(out_dir.join(format!(
+                    "{}_version.txt",
+                    config.minimap2_executable()
+                ))),
                 DIAMOND_TAG => Some(out_dir.join("diamond_version.txt")),
                 FLYE_TAG => Some(assembly_dir.join("assembly_version.txt")),
                 _ => None,
@@ -5089,11 +5092,17 @@ pub async fn check_versions(tools: Vec<&str>, out_dir: &PathBuf, config: &RunCon
     let mut failed_tools = Vec::new();
 
     for (tool, version) in &results {
-        if let Some(&min_version) = TOOL_VERSIONS.get(tool.as_str()) {
+        let version_key = if tool.as_str() == MINIMAP2_TAG {
+            config.minimap2_executable()
+        } else {
+            tool.as_str()
+        };
+
+        if let Some(&min_version) = TOOL_VERSIONS.get(version_key) {
             if *version < min_version {
                 failed_tools.push(format!(
                     "{} (version found: {}, required: >= {})",
-                    tool, version, min_version
+                    version_key, version, min_version
                 ));
             }
         } else {

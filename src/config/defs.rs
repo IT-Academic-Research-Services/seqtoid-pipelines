@@ -24,6 +24,7 @@ pub const FASTP_TAG: &str = "fastp";
 pub const PIGZ_TAG: &str = "pigz";
 pub const H5DUMP_TAG: &str = "h5dump";
 pub const MINIMAP2_TAG: &str = "minimap2";
+pub const MM2_PLUS_TAG: &str = "mm2-plus";
 pub const SAMTOOLS_TAG: &str = "samtools";
 pub const BCFTOOLS_TAG: &str = "bcftools";
 pub const KRAKEN2_TAG: &str = "kraken2";
@@ -157,6 +158,7 @@ lazy_static! {
         m.insert(SAMTOOLS_TAG, ToolVersion::new(1, 19, 0));
         m.insert(BCFTOOLS_TAG, ToolVersion::new(1, 19, 0));
         m.insert(MINIMAP2_TAG, ToolVersion::new(2, 24, 0));
+        m.insert(MM2_PLUS_TAG, ToolVersion::new(1, 3, 0));
         m.insert(KRAKEN2_TAG, ToolVersion::new(2, 1, 0));
         m.insert(PIGZ_TAG, ToolVersion::new(2, 5, 0));
         m.insert(FASTP_TAG, ToolVersion::new(1, 0, 0));
@@ -536,6 +538,19 @@ pub fn allocate_mmseqs_threads(
 }
 
 impl RunConfig {
+    /// Executable used for the minimap2-compatible CLI.
+    ///
+    /// `MINIMAP2_TAG` remains the logical tool-family tag for argument
+    /// generation and resource allocation; this method selects only the
+    /// executable that is spawned.
+    pub fn minimap2_executable(&self) -> &'static str {
+        if self.args.mm2_plus {
+            MM2_PLUS_TAG
+        } else {
+            MINIMAP2_TAG
+        }
+    }
+
     pub fn get_core_allocation(&self, tag: &str, subcommand: Option<&str>) -> CoreAllocation {
         match (tag, subcommand) {
             (MINIMAP2_TAG, _) | (KRAKEN2_TAG, _) | (MAFFT_TAG, _) | (NUCMER_TAG, _) | (FASTP_TAG, _)
