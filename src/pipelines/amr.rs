@@ -136,13 +136,29 @@ async fn resolve_amr_rgi_root(config: &RunConfig) -> Result<PathBuf, PipelineErr
 async fn spawn_amr_rgi(
     config: &RunConfig,
     root: &std::path::Path,
+    work_path: &std::path::Path,
     args: Vec<String>,
     stderr_log: PathBuf,
 ) -> anyhow::Result<(tokio::process::Child, JoinHandle<anyhow::Result<()>>)> {
+    // --local needs cwd/localDB, while kmer_query writes intermediate FASTAs
+    // into cwd regardless of the absolute output prefix. Isolate each stage.
+    let local_db = tokio::fs::canonicalize(root.join("localDB")).await?;
+    let local_link = work_path.join("localDB");
+    match tokio::fs::symlink_metadata(&local_link).await {
+        Ok(_) => {
+            if tokio::fs::canonicalize(&local_link).await? != local_db {
+                return Err(anyhow!("Unexpected localDB in RGI scratch {}", work_path.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::symlink(&local_db, &local_link).await?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     let stderr_file = tokio::fs::File::create(&stderr_log).await?.into_std().await;
     let child = rgi_command(config)?
         .args(args)
-        .current_dir(root)
+        .current_dir(work_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::from(stderr_file))
@@ -288,6 +304,7 @@ async fn run_rgi_bwt_kma(
     let (mut child, stderr_task) = spawn_amr_rgi(
         &config,
         rgi_db_root,
+        &work_path,
         args,
         stderr_log_path.clone(),
     )
@@ -616,7 +633,7 @@ async fn run_rgi_main(
 
         let (mut child, stderr_task) = spawn_amr_rgi(
             &config,
-            rgi_db_root, args, stderr_log_path.clone(),
+            rgi_db_root, &work_path, args, stderr_log_path.clone(),
         ).await.map_err(|e| PipelineError::ToolExecution {
             tool: RGI_TAG.to_string(),
             error: format!("RunRgiMain spawn failed: {}", e),
@@ -933,6 +950,7 @@ async fn run_rgi_kmer_bwt(
     let (mut child, stderr_task) = spawn_amr_rgi(
         &config,
         rgi_db_root,
+        &work_path,
         args,
         stderr_log_path.clone(),
     )
@@ -1190,6 +1208,7 @@ async fn run_rgi_kmer_main(
     let (mut child, stderr_task) = spawn_amr_rgi(
         &config,
         rgi_db_root,
+        &work_path,
         args,
         stderr_log_path.clone(),
     )
