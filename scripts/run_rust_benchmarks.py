@@ -37,7 +37,7 @@ def discover(root, recursive):
         match = MATE.fullmatch(stem)
         relative_parent = str(p.parent.relative_to(root))
         if not match:
-            singles.append((str(p.relative_to(root)), p, None))
+            singles.append((stem, p, None))
             continue
         base, sep, tag, chunk = (
             match["base"], match["sep"], match["tag"], match["chunk"] or ""
@@ -58,10 +58,15 @@ def discover(root, recursive):
         if set(mates) != {1, 2}:
             errors.append("Missing mate for tagged input: " + str(next(iter(mates.values()))))
             continue
-        label = str(Path(key[0]) / (entry["base"] + entry["chunk"]))
+        label = entry["base"] + entry["chunk"]
         jobs.append((label, mates[1], mates[2]))
     if errors:
         raise ValueError("\n".join(errors))
+    labels = set()
+    for label, _, _ in jobs:
+        if label.casefold() in labels:
+            raise ValueError("Duplicate sample name across inputs: " + label)
+        labels.add(label.casefold())
     return sorted(jobs, key=lambda job: job[0].casefold())
 
 def timestamp():
@@ -131,6 +136,9 @@ def main():
             filtered.append(common[i])
             i += 1
     common = filtered + ["--max-reads", str(opts.max_reads)]
+    if any(x in ("-o", "--out") or x.startswith("--out=") or
+           (x.startswith("-o") and not x.startswith("--")) for x in common):
+        parser.error("Output paths are managed by the benchmark; remove -o/--out from custom arguments.")
 
     print("Discovered {} samples ({} paired, {} single).".format(
         len(jobs), sum(b is not None for _, a, b in jobs),
@@ -146,32 +154,25 @@ def main():
     executable = str(Path(executable).resolve())
     results = opts.results_root.expanduser().resolve()
     results.mkdir(parents=True, exist_ok=True)
-    batch = Path(tempfile.mkdtemp(
-        prefix="run_" + dt.datetime.now().strftime("%Y%m%d_%H%M%S") + "_",
-        dir=str(results)))
-    (batch / "pipeline_args.json").write_text(json.dumps(common, indent=2) + "\n")
-    manifest = []
+    # Write directly into RESULTS_ROOT/<sample>; never overwrite an existing run.
+    for label, _, _ in jobs:
+        if (results / label).exists():
+            parser.error("Output already exists; choose a different --results-root: " + str(results / label))
     failed = False
-    print("Benchmark results:", batch, flush=True)
-    with (batch / "timings.tsv").open("w", newline="") as handle:
+    print("Benchmark results:", results, flush=True)
+    timings = results / "timings.tsv"
+    with timings.open("a", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t")
-        writer.writerow(["sample", "layout", "start_time", "end_time",
-                         "elapsed_seconds", "exit_status"])
-        handle.flush()
-        for index, (label, r1, r2) in enumerate(jobs, 1):
-            safe = "{:03d}_{}".format(index, re.sub(r"[^A-Za-z0-9_.-]", "_", label))
-            run_dir = batch / safe
+        if handle.tell() == 0:
+            writer.writerow(["sample", "layout", "start_time", "end_time",
+                             "elapsed_seconds", "exit_status"])
+            handle.flush()
+        for label, r1, r2 in jobs:
+            run_dir = results / label
             run_dir.mkdir()
-            cmd = [executable] + common + ["-i", str(r1)]
+            cmd = [executable] + common + ["--out", str(run_dir), "-i", str(r1)]
             if r2 is not None:
                 cmd += ["-I", str(r2)]
-            manifest.append(dict(sample=label, r1=str(r1),
-                                 r2=str(r2) if r2 else None,
-                                 run_dir=str(run_dir), command=cmd))
-            (batch / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            (run_dir / "command.sh").write_text(
-                "#!/usr/bin/env bash\n" +
-                " ".join(shlex.quote(x) for x in cmd) + "\n")
             print("\nRunning: {} ({})\nLogs: {}".format(
                 label, "paired" if r2 else "single", run_dir), flush=True)
             start = timestamp()
@@ -196,7 +197,7 @@ def main():
                 if not opts.continue_on_error:
                     print("Stopping after failed sample. See:", run_dir / "err.txt")
                     return status
-    print("Finished. Timings:", batch / "timings.tsv")
+    print("Finished. Timings:", timings)
     return 1 if failed else 0
 
 if __name__ == "__main__":
