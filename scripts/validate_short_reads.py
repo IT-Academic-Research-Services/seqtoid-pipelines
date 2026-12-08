@@ -560,8 +560,14 @@ def read_count_value(path: Path) -> float:
 
 
 def numeric_category(diff: float, pass_atol: float, warn_atol: float) -> str:
-    # Preserve the legacy validator thresholds exactly:
-    #   <= 0.005 equivalent, <= 0.05 warning, > 0.05 significant
+    # Exact semantic equality is IDENTICAL even when the raw files differ
+    # byte-for-byte.  Non-zero differences use the legacy tolerance bands.
+    #   0          identical
+    #   (0, 0.005] equivalent
+    #   (0.005, .05] warning
+    #   > .05       significant
+    if diff == 0:
+        return IDENTICAL
     if diff <= pass_atol:
         return EQUIVALENT
     if diff <= warn_atol:
@@ -845,6 +851,10 @@ def compare_json_files(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
     )
     if stats["text_mismatches"]:
         _bump_json_category(stats, proportion_category(text_prop))
+    if (stats["category"] == EQUIVALENT and stats["max_abs_diff"] == 0.0 and
+            stats["max_membership_discrepancy"] == 0.0 and
+            stats["text_mismatches"] == 0 and stats["structural_mismatches"] == 0):
+        stats["category"] = IDENTICAL
     status = status_for_category(stats["category"])
     stats["text_mismatch_proportion"] = text_prop
     details = (
@@ -903,14 +913,14 @@ def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
         count_category = proportion_category(prop)
         status = PASS if equal else FAIL
         return status, (
-            f"category={EQUIVALENT if equal else SIGNIFICANT}; "
+            f"category={IDENTICAL if equal else SIGNIFICANT}; "
             f"line multiset phase1={fp1.short()} phase2={fp2.short()}, "
             f"record_count_discrepancy={prop:.6f} ({count_category})"
         ), {
             "phase1_rows": fp1.count,
             "phase2_rows": fp2.count,
             "record_count_discrepancy": prop,
-            "category": EQUIVALENT if equal else SIGNIFICANT,
+            "category": IDENTICAL if equal else SIGNIFICANT,
         }
 
     key = next((k for k in preferred_keys if k in common_fields), None)
@@ -931,14 +941,14 @@ def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
         count_category = proportion_category(prop)
         status = PASS if equal else FAIL
         return status, (
-            f"category={EQUIVALENT if equal else SIGNIFICANT}; duplicate table keys; "
+            f"category={IDENTICAL if equal else SIGNIFICANT}; duplicate table keys; "
             f"line multiset phase1={fp1.short()} phase2={fp2.short()}, "
             f"record_count_discrepancy={prop:.6f} ({count_category})"
         ), {
             "phase1_rows": fp1.count,
             "phase2_rows": fp2.count,
             "record_count_discrepancy": prop,
-            "category": EQUIVALENT if equal else SIGNIFICANT,
+            "category": IDENTICAL if equal else SIGNIFICANT,
         }
 
     m1 = {row.get(key, ""): row for row in rows1}
@@ -991,6 +1001,9 @@ def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
     if text_mismatches:
         category = worse_category(category, proportion_category(text_prop))
 
+    if (id_prop == 0.0 and field_prop == 0.0 and numeric_warning == 0 and
+            numeric_significant == 0 and text_mismatches == 0 and max_diff == 0.0):
+        category = IDENTICAL
     status = status_for_category(category)
     details = (
         f"category={category}, key={key}, rows={len(rows1)}/{len(rows2)}, "
@@ -1345,7 +1358,7 @@ def compare_spec(spec: ArtifactSpec, sample: str, idx1: SampleIndex, idx2: Sampl
             equal = fp1 == fp2
             count_prop = record_count_discrepancy(fp1.count, fp2.count)
             count_category = proportion_category(count_prop)
-            category = EQUIVALENT if equal else SIGNIFICANT
+            category = IDENTICAL if equal else SIGNIFICANT
             if spec.nr_backend_sensitive and nr_mode == "semantic" and not equal:
                 category = WARNING
             status = status_for_category(category)
@@ -1370,7 +1383,7 @@ def compare_spec(spec: ArtifactSpec, sample: str, idx1: SampleIndex, idx2: Sampl
             equal = fp1 == fp2
             count_prop = record_count_discrepancy(fp1.count, fp2.count)
             count_category = proportion_category(count_prop)
-            category = EQUIVALENT if equal else SIGNIFICANT
+            category = IDENTICAL if equal else SIGNIFICANT
             status = status_for_category(category)
             details = (
                 f"category={category}, phase1={fp1.short()}, phase2={fp2.short()}, "
@@ -1463,7 +1476,7 @@ def compare_validated_reads(sample: str, idx1: SampleIndex, idx2: SampleIndex) -
         equal = fp1 == fp2
         count_prop = record_count_discrepancy(fp1.count, fp2.count)
         count_category = proportion_category(count_prop)
-        category = EQUIVALENT if equal else SIGNIFICANT
+        category = IDENTICAL if equal else SIGNIFICANT
         status = status_for_category(category)
         result = Result(
             sample, 10, "INPUT_QC", "validated reads (sequence-level)", status,
@@ -1521,7 +1534,7 @@ def compare_subsampled_reads(sample: str, idx1: SampleIndex, idx2: SampleIndex) 
             equal = fp1 == fp2
             count_prop = record_count_discrepancy(fp1.count, fp2.count)
             count_category = proportion_category(count_prop)
-            category = EQUIVALENT if equal else SIGNIFICANT
+            category = IDENTICAL if equal else SIGNIFICANT
             status = status_for_category(category)
             result = Result(
                 sample, 50, "DEDUP_SUBSAMPLE", f"subsampled reads {mate}", status,
@@ -1698,10 +1711,10 @@ def print_sample_report(sample: str, p1: Path, p2: Path, results: Sequence[Resul
     significant = first_by_categories(results, {SIGNIFICANT, MISSING})
 
     if nonident:
-        print(f"\n  FIRST NON-IDENTICAL: {nonident.stage} / {nonident.check} [{effective_category(nonident)}]")
+        print(f"\n  FIRST NON-IDENTICAL (SEMANTIC): {nonident.stage} / {nonident.check} [{effective_category(nonident)}]")
         print(f"    {nonident.details}")
     else:
-        print("\n  FIRST NON-IDENTICAL: NONE")
+        print("\n  FIRST NON-IDENTICAL (SEMANTIC): NONE")
 
     if material:
         print(f"  FIRST WARNING OR SIGNIFICANT: {material.stage} / {material.check} [{effective_category(material)}]")
