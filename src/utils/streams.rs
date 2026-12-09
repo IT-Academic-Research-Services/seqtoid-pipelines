@@ -365,6 +365,7 @@ pub async fn stream_to_cmd(
                 }
             } else {
                 writer.flush().await?;
+                total_written += batch.len();
             }
         }
 
