@@ -554,7 +554,7 @@ async fn bowtie2_align_and_sort_stream(
     (
         ReceiverStream<ParseOutput>, // BAM → for fastq extraction
         JoinHandle<Result<()>>,      // BAM write task
-        oneshot::Receiver<u64>,      // count rx
+        oneshot::Receiver<u64>, // total BAM alignment records, including unmapped
         Vec<JoinHandle<Result<(), anyhow::Error>>>,
         Vec<oneshot::Receiver<Result<(), anyhow::Error>>>,
         TempDir,
@@ -597,9 +597,6 @@ async fn bowtie2_align_and_sort_stream(
     } else {
         bt2_config.option("-U", "-")
     };
-
-    let bt2_args =
-        generate_cli(BOWTIE2_TAG, &config, Some(&bt2_config))?;
 
     let bt2_args = generate_cli(BOWTIE2_TAG, &config, Some(&bt2_config))?;
 
@@ -705,25 +702,66 @@ async fn bowtie2_align_and_sort_stream(
     });
 
     // ─────────────────────────────
-    // count
+    // Count BAM alignment records
     // ─────────────────────────────
 
-    let (count_tx, count_rx) = oneshot::channel();
+    // Includes mapped/unmapped and primary/secondary/supplementary records.
+    let count_config = SamtoolsConfig::new(SamtoolsSubcommand::View)
+        .flag("-c")
+        .positional("-");
+
+    let count_args =
+        generate_cli(SAMTOOLS_TAG, &config, Some(&count_config))?;
+
+    let (count_child, count_stdin_task, count_err_task) = stream_to_cmd(
+        config.clone(),
+        count_stream.into_inner(),
+        SAMTOOLS_TAG,
+        count_args,
+        StreamDataType::JustBytes,
+        config.args.verbose,
+        None,
+    )
+        .await?;
+
+    let mut count_stdout = {
+        let mut guard = count_child.lock().await;
+        guard
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("BAM counter stdout not available"))?
+    };
+
+    let (count_tx, count_rx) = oneshot::channel::<u64>();
+
     let count_task = tokio::spawn(async move {
-        let mut s = count_stream;
-        let mut lines = 0u64;
-        while let Some(item) = s.next().await {
-            if let ParseOutput::Bytes(b) = item {
-                if !b.is_empty() {
-                    lines += 1;
-                }
-            }
-        }
-        let _ = count_tx.send(lines);
-        Ok(())
+        use tokio::io::AsyncReadExt;
+
+        let mut output = Vec::new();
+        count_stdout.read_to_end(&mut output).await?;
+
+        // stream_to_cmd's stdin task also checks the child's exit status.
+        count_stdin_task.await??;
+        count_err_task.await??;
+
+        let text = std::str::from_utf8(&output)?;
+        let alignment_records = text.trim().parse::<u64>().map_err(|e| {
+            anyhow!(
+                "Invalid samtools view -c output {:?}: {}",
+                text,
+                e
+            )
+        })?;
+
+        // Some callers intentionally do not consume this count.
+        let _ = count_tx.send(alignment_records);
+
+        Ok::<(), anyhow::Error>(())
     });
 
     cleanup_tasks.push(count_task);
+
+
 
     Ok((
         fastq_stream,
