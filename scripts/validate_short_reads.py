@@ -551,12 +551,26 @@ def file_sha256(path: Path) -> str:
 
 
 def read_count_value(path: Path) -> float:
+    """Read a scalar or a singleton WDL JSON object; never scan key names."""
     with open_text(path) as fh:
-        text = fh.read()
-    m = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", text)
-    if not m:
-        raise ValueError(f"No numeric count found in {path}")
-    return float(m.group(0))
+        text = fh.read().strip()
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        value = text
+    if isinstance(value, dict):
+        if len(value) != 1:
+            raise ValueError(f"Expected one count field in {path}, got {len(value)}")
+        value = next(iter(value.values()))
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"Expected a numeric scalar count in {path}")
+    try:
+        count = float(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid numeric count in {path}: {value!r}") from exc
+    if not math.isfinite(count) or count < 0 or not count.is_integer():
+        raise ValueError(f"Expected a finite nonnegative integer count in {path}: {value!r}")
+    return count
 
 
 def numeric_category(diff: float, pass_atol: float, warn_atol: float) -> str:
@@ -893,16 +907,34 @@ def parse_float(value: str) -> Optional[float]:
 
 
 def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
-                   preferred_keys: Sequence[str] = ()) -> tuple[str, str, dict[str, Any]]:
+                   preferred_keys: Sequence[str] = (),
+                   fieldnames: Optional[Sequence[str]] = None) -> tuple[str, str, dict[str, Any]]:
     d1 = sniff_delimiter(p1)
     d2 = sniff_delimiter(p2)
     with open_text(p1) as f1, open_text(p2) as f2:
-        r1 = csv.DictReader(f1, delimiter=d1)
-        r2 = csv.DictReader(f2, delimiter=d2)
+        r1 = csv.DictReader(f1, delimiter=d1, fieldnames=fieldnames)
+        r2 = csv.DictReader(f2, delimiter=d2, fieldnames=fieldnames)
         rows1 = list(r1)
         rows2 = list(r2)
         fields1 = r1.fieldnames or []
         fields2 = r2.fieldnames or []
+
+    if fieldnames is not None:
+        # Explicit headerless contract: reject malformed rows and duplicate IDs.
+        for path, rows in ((p1, rows1), (p2, rows2)):
+            seen = set()
+            for number, row in enumerate(rows, 1):
+                if None in row or any(row.get(f) is None for f in fieldnames):
+                    raise ValueError(f"Malformed headerless table {path}, row {number}")
+                target = row[fieldnames[0]]
+                if not re.fullmatch(r"ERCC-\d{5}", target):
+                    raise ValueError(f"Invalid ERCC target in {path}, row {number}: {target!r}")
+                if target in seen:
+                    raise ValueError(f"Duplicate ERCC target in {path}: {target}")
+                seen.add(target)
+                value = row[fieldnames[1]]
+                if not re.fullmatch(r"\d+", value):
+                    raise ValueError(f"Invalid ERCC count in {path}, row {number}: {value!r}")
 
     common_fields = [f for f in fields1 if f in fields2]
     if not common_fields:
@@ -965,6 +997,7 @@ def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
     if f1set != f2set:
         category = worse_category(category, proportion_category(field_prop))
 
+    numeric_identical = 0
     numeric_equivalent = 0
     numeric_warning = 0
     numeric_significant = 0
@@ -985,7 +1018,9 @@ def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
                 diff = abs(af - bf)
                 max_diff = max(max_diff, diff)
                 cat = numeric_category(diff, pass_atol, warn_atol)
-                if cat == EQUIVALENT:
+                if cat == IDENTICAL:
+                    numeric_identical += 1
+                elif cat == EQUIVALENT:
                     numeric_equivalent += 1
                 elif cat == WARNING:
                     numeric_warning += 1
@@ -1009,7 +1044,7 @@ def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
         f"category={category}, key={key}, rows={len(rows1)}/{len(rows2)}, "
         f"common={len(common)}, only_phase1={len(only1)}, only_phase2={len(only2)}, "
         f"id_discrepancy={id_prop:.6f}, field_discrepancy={field_prop:.6f}, "
-        f"numeric_equivalent={numeric_equivalent}, numeric_warning={numeric_warning}, "
+        f"numeric_identical={numeric_identical}, numeric_equivalent={numeric_equivalent}, numeric_warning={numeric_warning}, "
         f"numeric_significant={numeric_significant}, max_abs_diff={max_diff:g}, "
         f"text_mismatches={text_mismatches}/{text_compared} ({text_prop:.6f})"
     )
@@ -1022,6 +1057,8 @@ def compare_tables(p1: Path, p2: Path, pass_atol: float, warn_atol: float,
         "only_phase2": len(only2),
         "id_discrepancy_proportion": id_prop,
         "field_discrepancy_proportion": field_prop,
+        "numeric_identical_cells": numeric_identical,
+        "numeric_compared_cells": numeric_identical + numeric_equivalent + numeric_warning + numeric_significant,
         "numeric_equivalent_cells": numeric_equivalent,
         "numeric_warning_cells": numeric_warning,
         "numeric_significant_cells": numeric_significant,
@@ -1101,7 +1138,7 @@ SPECS: tuple[ArtifactSpec, ...] = (
     ArtifactSpec(10, "INPUT_QC", "validated read count", ("validate_input_out.count",), ("validate_input_out.count",), "count"),
 
     # ERCC / fastp
-    ArtifactSpec(20, "ERCC_FASTP", "ERCC Bowtie2 counts", ("bowtie2_ERCC_counts.tsv",), ("bowtie2_ERCC_counts.tsv",), "table"),
+    ArtifactSpec(20, "ERCC_FASTP", "ERCC Bowtie2 counts", ("bowtie2_ERCC_counts.tsv",), ("bowtie2_ERCC_counts.tsv",), "ercc_counts"),
     ArtifactSpec(20, "ERCC_FASTP", "ERCC filtered read count", ("bowtie2_ercc_filtered_out.count",), ("bowtie2_ercc_filtered_out.count",), "count"),
     ArtifactSpec(20, "ERCC_FASTP", "fastp metrics", ("fastp.json",), ("fastp.json",), "json", ignore_json_keys=("command", "version")),
     ArtifactSpec(20, "ERCC_FASTP", "fastp output read count", ("fastp_out.count",), ("fastp_out.count",), "count"),
@@ -1401,6 +1438,13 @@ def compare_spec(spec: ArtifactSpec, sample: str, idx1: SampleIndex, idx2: Sampl
         elif spec.kind == "json":
             status, details, metrics = compare_json_files(
                 p1, p2, pass_atol, warn_atol, spec.ignore_json_keys
+            )
+            category = metrics.get("category", category_for_status(status))
+
+        elif spec.kind == "ercc_counts":
+            status, details, metrics = compare_tables(
+                p1, p2, pass_atol, warn_atol,
+                preferred_keys=("target_id",), fieldnames=("target_id", "count"),
             )
             category = metrics.get("category", category_for_status(status))
 
