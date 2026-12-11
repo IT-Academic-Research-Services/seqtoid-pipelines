@@ -365,6 +365,7 @@ pub async fn stream_to_cmd(
                 }
             } else {
                 writer.flush().await?;
+                total_written += batch.len();
             }
         }
 
@@ -1040,34 +1041,66 @@ pub async fn stream_to_file(
 ///
 /// # Returns
 /// Result<Vec<String>> containing the lines from the selected stream.
-pub async fn read_child_output_to_vec(child: &mut Child, stream: ChildStream, config: &RunConfig) -> Result<Vec<String>> {
-    let rx = parse_child_output(child, stream, ParseMode::Bytes, &config).await?;
-    let mut stream = ReceiverStream::new(rx);
+pub async fn read_child_output_to_vec(
+    child: &mut Child,
+    stream: ChildStream,
+    _config: &RunConfig,
+) -> Result<Vec<String>> {
+    // Take ownership of only the selected output stream.
+    let output: Box<dyn tokio::io::AsyncRead + Unpin + Send> = match stream {
+        ChildStream::Stdout => Box::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("Child stdout not available"))?,
+        ),
+        ChildStream::Stderr => Box::new(
+            child
+                .stderr
+                .take()
+                .ok_or_else(|| anyhow!("Child stderr not available"))?,
+        ),
+    };
+
+    let mut reader = tokio::io::BufReader::new(output);
+    let mut line_bytes = Vec::new();
     let mut lines = Vec::new();
 
-    while let Some(item) = stream.next().await {
-        match item {
-            ParseOutput::Bytes(chunk) => {
-                let text = String::from_utf8_lossy(&chunk);
-                for line in text.lines() {
-                    let trimmed = line.trim_end();
-                    if !trimmed.is_empty() {
-                        lines.push(trimmed.to_string());
-                    }
-                }
-            }
-            ParseOutput::Fastq(_) => {
-                return Err(anyhow!("Unexpected Fastq record when parsing bytes"));
-            }
-            ParseOutput::Fasta(_) => {
-                return Err(anyhow!("Unexpected Fastq record when parsing bytes"));
-            }
+    loop {
+        line_bytes.clear();
+
+        // read_until accumulates across underlying reads.
+        // It returns a complete newline-terminated line, or the final
+        // unterminated line at EOF. Read errors propagate to the caller.
+        let bytes_read =
+            tokio::io::AsyncBufReadExt::read_until(
+                &mut reader,
+                b'\n',
+                &mut line_bytes,
+            )
+                .await?;
+
+        if bytes_read == 0 {
+            break;
+        }
+
+        // Decode only AFTER the complete line has been assembled.
+        // This also prevents splitting a valid UTF-8 character across
+        // separate lossy conversions.
+        let text = String::from_utf8_lossy(&line_bytes);
+        let trimmed = text.trim_end();
+
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_string());
         }
     }
 
     let status = child.wait().await?;
     if !status.success() {
-        return Err(anyhow!("Child process exited with non-zero status: {}", status));
+        return Err(anyhow!(
+            "Child process exited with non-zero status: {}",
+            status
+        ));
     }
 
     Ok(lines)
@@ -2025,6 +2058,227 @@ mod tests {
         run_config.base_buffer_size = base_buffer_size;
 
         Arc::new(run_config)
+    }
+
+
+    // Regression tests for read_child_output_to_vec.
+    // Lines larger than 8192 bytes MUST cross the current reader's chunk boundary.
+    async fn boundary_capture(input: &[u8], stderr: bool) -> Result<Vec<String>> {
+        let config = create_test_run_config();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input.txt");
+        std::fs::write(&path, input)?;
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(if stderr { "cat >&2" } else { "cat" });
+        command.stdin(std::process::Stdio::from(std::fs::File::open(&path)?));
+        command.stdout(if stderr {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::piped()
+        });
+        command.stderr(if stderr {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        });
+        command.kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let stream = if stderr { ChildStream::Stderr } else { ChildStream::Stdout };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            read_child_output_to_vec(&mut child, stream, &config),
+        ).await;
+        match result {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Err(anyhow::anyhow!("boundary capture timed out"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_stdout_long_line() -> Result<()> {
+        let expected = "A".repeat(32769);
+        let input = format!("{}\n", expected);
+        let got = boundary_capture(input.as_bytes(), false).await?;
+        assert_eq!(got.len(), 1, "One logical line was split into fragments");
+        assert_eq!(got[0].as_bytes(), expected.as_bytes());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_stderr_long_line() -> Result<()> {
+        let expected = "E".repeat(32769);
+        let got = boundary_capture(format!("{}\n", expected).as_bytes(), true).await?;
+        assert_eq!(got.len(), 1, "stderr line was split into fragments");
+        assert_eq!(got[0].as_bytes(), expected.as_bytes());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_unterminated_final_line() -> Result<()> {
+        let expected = "Z".repeat(32769);
+        let got = boundary_capture(expected.as_bytes(), false).await?;
+        assert_eq!(got.len(), 1, "Final line without newline must remain intact");
+        assert_eq!(got[0].as_bytes(), expected.as_bytes());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_sam_records_and_ercc_counts() -> Result<()> {
+        // Long SEQ/QUAL fields are legal SAM. Every record crosses chunks.
+        // Exact line equality detects both missing and invented record fragments.
+        let seq = "A".repeat(12000);
+        let qual = "I".repeat(12000);
+        let targets = ["ERCC-00002", "ERCC-00003", "ERCC-00002"];
+        let expected: Vec<String> = targets.iter().enumerate().map(|(i, target)| {
+            format!("read{}\t0\t{}\t1\t60\t12000M\t*\t0\t0\t{}\t{}", i, target, seq, qual)
+        }).collect();
+        let input = format!("{}\n", expected.join("\n"));
+        let got = boundary_capture(input.as_bytes(), false).await?;
+        assert_eq!(got.len(), expected.len(), "SAM records were fragmented");
+        for (i, (actual, wanted)) in got.iter().zip(&expected).enumerate() {
+            assert!(actual == wanted, "SAM record {} differs: got {} bytes, expected {}", i, actual.len(), wanted.len());
+        }
+        let mut counts = std::collections::BTreeMap::<String, u64>::new();
+        for line in &got {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert!(fields.len() >= 11, "Incomplete SAM record");
+            *counts.entry(fields[2].to_owned()).or_default() += 1;
+        }
+        let wanted = std::collections::BTreeMap::from([
+            ("ERCC-00002".to_owned(), 2u64),
+            ("ERCC-00003".to_owned(), 1u64),
+        ]);
+        assert_eq!(counts, wanted);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_multibyte_text() -> Result<()> {
+        let expected = "\u{20ac}".repeat(12000);
+        let got = boundary_capture(format!("{}\n", expected).as_bytes(), false).await?;
+        assert_eq!(got.len(), 1, "UTF-8 line was fragmented");
+        assert_eq!(got[0].as_bytes(), expected.as_bytes(), "UTF-8 bytes changed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_existing_short_line_contract() -> Result<()> {
+        let got = boundary_capture(b"alpha\n\n beta\r\ngamma", false).await?;
+        assert_eq!(got, vec!["alpha", " beta", "gamma"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_empty_output() -> Result<()> {
+        assert!(boundary_capture(b"", false).await?.is_empty());
+        Ok(())
+    }
+
+
+    #[tokio::test]
+    async fn boundary_regression_many_short_sam_lines() -> Result<()> {
+        let targets = ["ERCC-00002", "ERCC-00003", "ERCC-00145"];
+        let mut expected = Vec::new();
+        let mut expected_counts = std::collections::BTreeMap::<String, u64>::new();
+        for i in 0..10000usize {
+            let target = targets[i % targets.len()];
+            let qname = format!("read{}_{}", i, "x".repeat(i % 73));
+            let line = format!(
+                "{}\t0\t{}\t1\t60\t50M\t*\t0\t0\t{}\t{}",
+                qname, target, "A".repeat(50), "I".repeat(50)
+            );
+            assert!(line.len() < 8192);
+            expected.push(line);
+            *expected_counts.entry(target.to_owned()).or_default() += 1;
+        }
+        let input = format!("{}\n", expected.join("\n"));
+        assert!(input.len() > 8192 * 100);
+        let got = boundary_capture(input.as_bytes(), false).await?;
+        assert_eq!(got.len(), expected.len(), "Short SAM records were lost or fragmented");
+        let mut actual_counts = std::collections::BTreeMap::<String, u64>::new();
+        for (i, (actual, wanted)) in got.iter().zip(&expected).enumerate() {
+            assert!(actual == wanted, "SAM record {} changed or moved", i);
+            let fields: Vec<_> = actual.split('\t').collect();
+            assert_eq!(fields.len(), 11, "Invalid SAM record {}", i);
+            *actual_counts.entry(fields[2].to_owned()).or_default() += 1;
+        }
+        assert_eq!(actual_counts, expected_counts);
+        assert_eq!(actual_counts.values().sum::<u64>(), 10000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_nonzero_exit_after_output() -> Result<()> {
+        let config = create_test_run_config();
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "printf 'valid output\\n'; exit 7"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            read_child_output_to_vec(&mut child, ChildStream::Stdout, &config),
+        ).await;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(anyhow::anyhow!("nonzero-exit test timed out"));
+            }
+        };
+        let error = result.expect_err("Failed child output must not be accepted as success");
+        assert!(error.to_string().contains("non-zero"), "Unexpected error: {}", error);
+        let status = child.wait().await?;
+        assert_eq!(status.code(), Some(7));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_missing_selected_stream() -> Result<()> {
+        let config = create_test_run_config();
+        for stream in [ChildStream::Stdout, ChildStream::Stderr] {
+            let mut child = tokio::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                read_child_output_to_vec(&mut child, stream, &config),
+            ).await;
+            // Reap the child even when the function returns early for a missing pipe.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let result = result.map_err(|_| anyhow::anyhow!("missing-stream test timed out"))?;
+            let error = result.expect_err("Missing selected pipe must return an error");
+            let expected = match stream {
+                ChildStream::Stdout => "stdout",
+                ChildStream::Stderr => "stderr",
+            };
+            assert!(error.to_string().contains(expected), "Unexpected error: {}", error);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boundary_regression_whitespace_compatibility() -> Result<()> {
+        let input = b"  leading spaces\n\tleading-tab\nleft\tmiddle\tright\ntrailing spaces   \ntrailing tabs\t\t\ncrlf\r\n\n   \n\t\r\n  final\tvalue  ";
+        let expected = vec![
+            "  leading spaces", "\tleading-tab", "left\tmiddle\tright",
+            "trailing spaces", "trailing tabs", "crlf", "  final\tvalue",
+        ];
+        for stderr in [false, true] {
+            let got = boundary_capture(input, stderr).await?;
+            assert_eq!(got, expected, "Whitespace contract changed (stderr={})", stderr);
+        }
+        Ok(())
     }
 
 
