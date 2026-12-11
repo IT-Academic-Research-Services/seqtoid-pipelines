@@ -971,7 +971,7 @@ async fn bowtie2_filter_files(
     let (
         fastq_input_stream,
         bam_write_task,
-        count_rx,
+        alignment_count_rx,
         mut cleanup_tasks,
         cleanup_receivers,
         temp_dir,
@@ -1033,13 +1033,11 @@ async fn bowtie2_filter_files(
         )
             .await?;
 
-        cleanup_tasks.push(stdin_task);
-        cleanup_tasks.push(err_task);
-
-        {
-            let mut guard = child.lock().await;
-            guard.wait().await?;
-        }
+        // stream_to_cmd's stdin task owns child waiting and checks exit status.
+        // Do not hold the child mutex while waiting: the writer may need it.
+        join_with_error_handling(stdin_task).await?;
+        join_with_error_handling(err_task).await?;
+        drop(child);
     } else {
         // streaming fastq (no -o flag)
         let fastq_config = SamtoolsConfig::new(SamtoolsSubcommand::Fastq)
@@ -1067,7 +1065,6 @@ async fn bowtie2_filter_files(
         )
             .await?;
 
-        cleanup_tasks.extend([fastq_task, fastq_err_task]);
 
         let fastq_stream = {
             let mut guard = fastq_child.lock().await;
@@ -1083,8 +1080,35 @@ async fn bowtie2_filter_files(
             false
         )
             .await?;
-        cleanup_tasks.push(write_task);
+        // Finish the file before counting it or passing its path to HISAT2.
+        join_with_error_handling(write_task).await?;
+        join_with_error_handling(fastq_task).await?;
+        join_with_error_handling(fastq_err_task).await?;
     }
+
+    // The inner receiver counts all BAM alignments, not retained FASTQ reads.
+    // Preserve its completion/error signal without exposing that count as output.
+    let _alignment_records = alignment_count_rx.await?;
+
+    // raw_read_count validates paired count equality and returns R1 + R2.
+    // needletail cannot open an empty FASTX file, so handle valid empty output.
+    let r1_empty = tokio::fs::metadata(&fq1).await?.len() == 0;
+    let r2_empty = match &fq2 {
+        Some(path) => tokio::fs::metadata(path).await?.len() == 0,
+        None => true,
+    };
+    let retained_reads = if r1_empty && r2_empty {
+        0
+    } else {
+        join_with_error_handling(crate::utils::fastx::raw_read_count(
+            fq1.clone(),
+            fq2.clone(),
+        )).await?
+    };
+    let (count_tx, count_rx) = oneshot::channel();
+    count_tx.send(retained_reads).map_err(|_| {
+        PipelineError::Other(anyhow!("Host Bowtie2 retained-count receiver dropped"))
+    })?;
 
     Ok((
         fq1,
@@ -9525,7 +9549,7 @@ pub(crate) async fn run_host_filter(
     }
 
     // because the stream is forced to checkpoint by hisat2, we can await the kallisto receiver from the fanout here
-    kallisto_done.await?;
+    kallisto_done.await??;
 
     // Host bt2 fanout is done (its fastq branch fed into hisat2)
     for rx in host_bt2_cleanup_receivers {
