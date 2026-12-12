@@ -1471,6 +1471,10 @@ def compare_spec(spec: ArtifactSpec, sample: str, idx1: SampleIndex, idx2: Sampl
             sample, spec.stage_order, spec.stage, spec.name, status,
             str(p1), str(p2), details, metrics, category=category,
         )
+        if spec.kind == "ercc_counts":
+            result.metrics.update(ercc_magnitude(p1, p2))
+        if RECORD_OVERLAP and spec.kind in ("m8", "hitsummary", "unordered_lines", "sequence"):
+            result.metrics.update(disk_record_overlap(p1, p2, spec.kind))
         attach_checksums(result, p1, p2)
         cdetail = checksum_detail(result)
         if cdetail:
@@ -1724,52 +1728,13 @@ def first_divergence(results: Sequence[Result]) -> Optional[Result]:
     return first_by_categories(results, {SIGNIFICANT, MISSING})
 
 
-def print_sample_report(sample: str, p1: Path, p2: Path, results: Sequence[Result]) -> None:
-    print(f"\n{'=' * 100}")
-    print(f"SAMPLE {sample}")
-    print(f"  phase1: {p1}")
-    print(f"  phase2: {p2}")
-    print(f"{'-' * 100}")
-    for _, stage, status in stage_statuses(results):
-        stage_results = [r for r in results if r.stage == stage]
-        cats = Counter(effective_category(r) for r in stage_results)
-        cat_summary = ", ".join(
-            f"{k}={cats[k]}" for k in (IDENTICAL, EQUIVALENT, WARNING, SIGNIFICANT, MISSING, SKIPPED)
-            if cats[k]
-        )
-        symbol = {PASS: "PASS", WARN: "WARN", FAIL: "FAIL", SKIP: "SKIP"}[status]
-        print(f"  {stage:<24} {symbol:<4}  [{cat_summary}]")
-        for r in stage_results:
-            cat = effective_category(r)
-            if cat in (EQUIVALENT, WARNING, SIGNIFICANT, MISSING):
-                label = {
-                    EQUIVALENT: "EQ",
-                    WARNING: "WARN",
-                    SIGNIFICANT: "SIG",
-                    MISSING: "MISS",
-                }[cat]
-                print(f"      {label:<4} {r.check}: {r.details}")
-
-    nonident = first_by_categories(results, {EQUIVALENT, WARNING, SIGNIFICANT, MISSING})
-    material = first_by_categories(results, {WARNING, SIGNIFICANT, MISSING})
-    significant = first_by_categories(results, {SIGNIFICANT, MISSING})
-
-    if nonident:
-        print(f"\n  FIRST NON-IDENTICAL (SEMANTIC): {nonident.stage} / {nonident.check} [{effective_category(nonident)}]")
-        print(f"    {nonident.details}")
-    else:
-        print("\n  FIRST NON-IDENTICAL (SEMANTIC): NONE")
-
-    if material:
-        print(f"  FIRST WARNING OR SIGNIFICANT: {material.stage} / {material.check} [{effective_category(material)}]")
-    else:
-        print("  FIRST WARNING OR SIGNIFICANT: NONE")
-
-    if significant:
-        print(f"  FIRST SIGNIFICANT DIVERGENCE: {significant.stage} / {significant.check}")
-        print(f"    {significant.details}")
-    else:
-        print("  FIRST SIGNIFICANT DIVERGENCE: NONE")
+def print_sample_report(sample, p1, p2, results):
+    print(f"\nSAMPLE {sample} | magnitude-first comparison")
+    for r in sorted(results, key=lambda r: (r.stage_order, r.check)):
+        if r.check in TRAJECTORY_CHECKS:
+            print(f"  {r.stage}: {magnitude_phrase(r)}")
+    errors=[r for r in results if 'comparison error:' in r.details]
+    for r in errors: print(f"  COMPARISON ERROR {r.check}: {r.details}")
 
 
 def write_reports(outdir: Path, all_results: Sequence[Result], pairs_meta: list[dict[str, Any]],
@@ -2090,11 +2055,166 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             "to be one-to-one."
         ),
     )
+    p.add_argument("--record-overlap", action="store_true",
+        help="Measure exact normalized-record multiset overlap for m8/hitsummary/sequence artifacts using temporary SQLite disk space; can be slow and disk-intensive")
     return p.parse_args(argv)
 
 
+
+RECORD_OVERLAP = False
+
+# Magnitude-first reporting. Percentages use Phase 1 as the reference denominator.
+def count_metrics(a, b):
+    delta = b - a
+    return {"phase1_count": a, "phase2_count": b, "signed_delta": delta,
+            "absolute_delta": abs(delta),
+            "signed_percent_vs_phase1": 100 * delta / a if a else (0.0 if b == 0 else None),
+            "absolute_percent_vs_phase1": 100 * abs(delta) / a if a else (0.0 if b == 0 else None),
+            "symmetric_percent": 200 * abs(delta) / (abs(a) + abs(b)) if a or b else 0.0}
+
+
+def ercc_magnitude(p1, p2):
+    def load(p):
+        out = {}
+        with open_text(p) as f:
+            for line in f:
+                if not line.strip(): continue
+                fields = line.split()
+                if len(fields) != 2 or not re.fullmatch(r'ERCC-\d{5}', fields[0]):
+                    raise ValueError('Expected headerless ERCC target/count table')
+                if fields[0] in out: raise ValueError('Duplicate ERCC target')
+                out[fields[0]] = int(fields[1])
+        return out
+    a, b = load(p1), load(p2)
+    keys = set(a) | set(b)
+    l1 = sum(abs(a.get(k, 0) - b.get(k, 0)) for k in keys)
+    total = sum(a.values())
+    return dict(count_metrics(total, sum(b.values())),
+                measurement='ERCC assigned-count total (not unique reads)',
+                ercc_l1_absolute=l1,
+                ercc_l1_percent_vs_phase1=100*l1/total if total else (0.0 if not l1 else None),
+                targets_phase1=len(a), targets_phase2=len(b),
+                targets_changed=sum(a.get(k, 0) != b.get(k, 0) for k in keys))
+
+
+def disk_record_overlap(p1, p2, kind):
+    """Exact normalized-record multiset overlap, disk-backed and duplicate-aware.
+
+    Does not equate alignment rows with unique reads. SHA256 is used as a
+    compact record key; equality is subject to the usual hash-collision caveat.
+    """
+    import sqlite3, tempfile
+    with tempfile.TemporaryDirectory(prefix='shortread-overlap-') as tmp:
+        db = sqlite3.connect(str(Path(tmp)/'records.sqlite'))
+        try:
+            db.execute('PRAGMA journal_mode=OFF')
+            db.execute('PRAGMA synchronous=OFF')
+            db.execute('PRAGMA temp_store=FILE')
+            db.execute('CREATE TABLE records (h BLOB PRIMARY KEY, a INTEGER DEFAULT 0, b INTEGER DEFAULT 0) WITHOUT ROWID')
+            for path, col in ((p1, 'a'), (p2, 'b')):
+                if kind == 'sequence': records = iter_sequence_records(path)
+                else: records = iter_nonempty_lines(path, skip_comments=(kind == 'm8'))
+                sql = f'INSERT INTO records(h,{col}) VALUES (?,1) ON CONFLICT(h) DO UPDATE SET {col}={col}+1'
+                batch = []
+                for record in records:
+                    batch.append((hashlib.sha256(record).digest(),))
+                    if len(batch) == 10000:
+                        db.executemany(sql, batch); batch.clear()
+                if batch: db.executemany(sql, batch)
+                db.commit()
+            common, n1, n2 = db.execute('SELECT COALESCE(SUM(MIN(a,b)),0), COALESCE(SUM(a),0), COALESCE(SUM(b),0) FROM records').fetchone()
+            union = n1+n2-common
+            return {'common_records': common, 'phase1_only_records': n1-common,
+                    'phase2_only_records': n2-common,
+                    'record_multiset_jaccard': common/union if union else 1.0,
+                    'record_content_discrepancy_percent': 100*(union-common)/union if union else 0.0,
+                    'overlap_method': 'disk-backed normalized-record SHA256 multiset'}
+        finally: db.close()
+
+
+def magnitude_for_result(r):
+    m = r.metrics
+    if r.status == SKIP or 'comparison error:' in r.details:
+        return {'measurement': 'unavailable', 'note': r.details}
+    if 'phase1_count' in m: return m
+    if 'phase1' in m and 'phase2' in m:
+        return dict(count_metrics(m['phase1'], m['phase2']), measurement='reported count')
+    if 'phase1_records' in m and 'phase2_records' in m:
+        return dict(count_metrics(m['phase1_records'], m['phase2_records']),
+                    measurement='records (alignment rows are not unique reads)',
+                    **{k: m[k] for k in ('semantic_fingerprint_equal', 'common_records',
+                       'phase1_only_records', 'phase2_only_records', 'record_multiset_jaccard',
+                       'record_content_discrepancy_percent') if k in m})
+    return {'measurement': 'structured content; see checks.tsv metrics_json'}
+
+
+def magnitude_phrase(r):
+    m = magnitude_for_result(r)
+    if m['measurement'] == 'unavailable': return r.check + ': unavailable'
+    pct = m.get('absolute_percent_vs_phase1')
+    if 'phase1_count' in m:
+        if pct == 0: text = r.check + ': same count'
+        elif pct is None: text = r.check + ': Phase 1 zero; percentage undefined'
+        else:
+            direction = 'more' if m['signed_delta'] > 0 else 'fewer'
+            text = f'{r.check}: {pct:.3g}% {direction}'
+        text += f" ({m['phase1_count']:,} -> {m['phase2_count']:,})"
+        if 'ercc_l1_percent_vs_phase1' in m:
+            l1 = m['ercc_l1_percent_vs_phase1']
+            text += f'; per-target L1 difference {l1:.3g}%' if l1 is not None else '; per-target L1 percentage undefined'
+        content = m.get('semantic_fingerprint_equal')
+        if content is True: text += '; normalized content identical'
+        elif content is False:
+            cp = m.get('record_content_discrepancy_percent')
+            text += (f'; record-content discrepancy {cp:.3g}%' if cp is not None
+                     else '; content differs (extent not measured; use --record-overlap)')
+        return text
+    return r.check + ': structured-content comparison (see detailed metrics)'
+
+
+TRAJECTORY_CHECKS = (
+    'raw read count', 'validated read count', 'ERCC Bowtie2 counts',
+    'ERCC filtered read count', 'fastp output read count',
+    'Bowtie2 host filtered count', 'HISAT2 host filtered count',
+    'deduplicated read count', 'subsampled read count',
+    'NT raw m8', 'NT deduped m8', 'NR raw m8', 'NR deduped m8')
+
+
+def write_magnitude_reports(outdir, results):
+    fields = ['sample','stage','check','measurement','phase1_count','phase2_count',
+              'signed_delta','absolute_delta','signed_percent_vs_phase1',
+              'absolute_percent_vs_phase1','symmetric_percent','semantic_fingerprint_equal',
+              'common_records','phase1_only_records','phase2_only_records',
+              'record_multiset_jaccard','record_content_discrepancy_percent',
+              'ercc_l1_absolute','ercc_l1_percent_vs_phase1','targets_changed','note']
+    rows = []
+    for r in results:
+        m = magnitude_for_result(r)
+        rows.append(dict(sample=r.sample, stage=r.stage, check=r.check, **{k:v for k,v in m.items() if k in fields}))
+    with open(outdir/'stage_metrics.tsv','w',newline='',encoding='utf-8') as f:
+        w=csv.DictWriter(f,fieldnames=fields,delimiter='\t'); w.writeheader(); w.writerows(rows)
+    with open(outdir/'trajectories.txt','w',encoding='utf-8') as f:
+        f.write('Percent change denominator: Phase 1. Positive = more in Phase 2.\n'
+                'ERCC total counts and per-target L1 are separate measurements.\n'
+                'Alignment rows are not unique reads. Equal counts do not imply equal content.\n\n')
+        for sample in sorted({r.sample for r in results}):
+            lookup={r.check:r for r in results if r.sample==sample}
+            line=sample+': '+' -> '.join(magnitude_phrase(lookup[k]) for k in TRAJECTORY_CHECKS if k in lookup)
+            f.write(line+'\n\n'); print('\nTRAJECTORY '+line)
+    with open(outdir/'sample_variation.tsv','w',newline='',encoding='utf-8') as f:
+        w=csv.DictWriter(f,fieldnames=['check','samples_measured','min_abs_percent','median_abs_percent','max_abs_percent','largest_difference_sample'],delimiter='\t'); w.writeheader()
+        import statistics
+        for check in TRAJECTORY_CHECKS:
+            values=[(r['absolute_percent_vs_phase1'],r['sample']) for r in rows if r['check']==check and r.get('absolute_percent_vs_phase1') is not None]
+            if values:
+                vals=[v for v,_ in values]; largest=max(values)
+                w.writerow(dict(check=check,samples_measured=len(vals),min_abs_percent=min(vals),median_abs_percent=statistics.median(vals),max_abs_percent=max(vals),largest_difference_sample=largest[1]))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    global RECORD_OVERLAP
     args = parse_args(argv)
+    RECORD_OVERLAP = args.record_overlap
     root1 = args.phase1_root.resolve()
     root2 = args.phase2_root.resolve()
 
@@ -2143,11 +2263,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.pass_atol, args.warn_atol, args.strict_missing,
     )
 
+    write_magnitude_reports(args.outdir, all_results)
     counts = Counter(r.status for r in all_results)
     cat_counts = Counter(effective_category(r) for r in all_results)
     print(f"\n{'=' * 100}")
     print(
-        f"TOTAL checks={len(all_results)} PASS={counts[PASS]} WARN={counts[WARN]} "
+        f"SECONDARY LEGACY GATES checks={len(all_results)} PASS={counts[PASS]} WARN={counts[WARN]} "
         f"FAIL={counts[FAIL]} SKIP={counts[SKIP]}"
     )
     print(
