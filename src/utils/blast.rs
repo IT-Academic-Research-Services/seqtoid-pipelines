@@ -654,10 +654,28 @@ pub fn process_record_pair(
         return Ok(());
     }
 
-    let cluster_size = duplicate_clusters
-        .get(read_id)
-        .map(|e| e.value().size)
-        .unwrap_or(1);
+    // Resolve pair-level metadata without changing the mate-specific hit ID.
+    // Exact keys take precedence; remove at most one terminal mate suffix.
+    let cluster_size = if let Some(entry) = duplicate_clusters.get(read_id) {
+        entry.value().size
+    } else {
+        let base_id = read_id
+            .strip_suffix("/1")
+            .or_else(|| read_id.strip_suffix("/2"));
+        match base_id {
+            Some(base_id) => duplicate_clusters
+                .get(base_id)
+                .map(|entry| entry.value().size)
+                .ok_or_else(|| anyhow!(
+                    "process_record_pair({}): duplicate cluster missing for hit '{}' (also tried base key '{}')",
+                    count_type, read_id, base_id
+                ))?,
+            None => return Err(anyhow!(
+                "process_record_pair({}): duplicate cluster missing for hit '{}'",
+                count_type, read_id
+            )),
+        }
+    };
 
     let mut agg_key = cleaned;
     while !agg_key.is_empty() {
@@ -3249,7 +3267,7 @@ mod tests {
             "NT",
             None,
         )
-        .expect("process_record_pair should not fail");
+            .expect("process_record_pair should not fail");
 
         assert!(agg.is_empty());
     }
@@ -3259,6 +3277,10 @@ mod tests {
         let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::default();
         let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::default();
         let duplicate_clusters: DashMap<String, ClusterInfo> = DashMap::new();
+        duplicate_clusters.insert(
+            "read1".to_string(),
+            ClusterInfo { size: 1, members: vec!["read1".to_string()] },
+        );
         let should_keep = |_: &[i32]| true;
 
         let hit = b"read1\t1\t1\t0\t1\t10\t100";
@@ -3274,7 +3296,7 @@ mod tests {
             "NT",
             None,
         )
-        .expect("process_record_pair should succeed");
+            .expect("process_record_pair should succeed");
 
         assert!(!agg.is_empty());
         let bucket = agg.values().next().unwrap();
@@ -3289,6 +3311,10 @@ mod tests {
         let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::default();
         let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::default();
         let duplicate_clusters: DashMap<String, ClusterInfo> = DashMap::new();
+        duplicate_clusters.insert(
+            "read1".to_string(),
+            ClusterInfo { size: 1, members: vec!["read1".to_string()] },
+        );
         let should_keep = |_: &[i32]| true;
 
         let hit = b"read1\t1\t1\t0\t1\t10\t100";
@@ -3304,7 +3330,7 @@ mod tests {
             "merged_NT_NR",
             Some("NR"),
         )
-        .expect("process_record_pair should succeed");
+            .expect("process_record_pair should succeed");
 
         let bucket = agg.values().next().unwrap();
         assert_eq!(bucket.base_count, 100);
@@ -3427,4 +3453,95 @@ mod tests {
         assert_eq!(lines[0], b"read1\tACC1\n".to_vec());
         assert_eq!(lines[1], b"read2\tACC2\n".to_vec());
     }
+
+    // Exercises the production aggregation helper, not a lookup reimplementation.
+    fn nt_cluster_test_map(entries: &[(&str, u64)]) -> DashMap<String, ClusterInfo> {
+        let map = DashMap::new();
+        for &(id, size) in entries {
+            map.insert(id.to_string(), ClusterInfo {
+                size,
+                members: vec![id.to_string()],
+            });
+        }
+        map
+    }
+
+    fn nt_cluster_test_record(
+        id: &str,
+        taxid: i32,
+        count_type: &str,
+        clusters: &DashMap<String, ClusterInfo>,
+        agg: &mut AHashMap<Vec<i32>, AggBucket>,
+    ) -> Result<()> {
+        let m8 = format!(
+            "{}\tACC1\t99.0\t100\t0\t0\t1\t100\t1\t100\t1e-20\t200", id
+        );
+        let hit = format!("{}\t1\t{}\tACC1\t{}\t10\t100", id, taxid, taxid);
+        process_record_pair(
+            m8.as_bytes(), hit.as_bytes(), agg, &mut AHashMap::new(),
+            clusters, &|_| true, count_type, None,
+        )
+    }
+
+    #[test]
+    fn test_nt_cluster_lookup_exact_precedence_and_singletons() {
+        let clusters = nt_cluster_test_map(&[("read", 7), ("read/1", 1)]);
+        let mut agg = AHashMap::new();
+        nt_cluster_test_record("read/1", 1, "NT", &clusters, &mut agg).unwrap();
+        let bucket = agg.get(&vec![1, 10, 100]).unwrap();
+        assert_eq!(bucket.unique_count, 1);
+        assert_eq!(bucket.nonunique_count, 1);
+        assert_eq!(bucket.base_count, 100);
+    }
+
+    #[test]
+    fn test_nt_cluster_lookup_preserves_separate_mate_assignments() {
+        let clusters = nt_cluster_test_map(&[("read", 4)]);
+        let mut agg = AHashMap::new();
+        nt_cluster_test_record("read/1", 1, "NT", &clusters, &mut agg).unwrap();
+        nt_cluster_test_record("read/2", 2, "NT", &clusters, &mut agg).unwrap();
+        for taxid in [1, 2] {
+            let bucket = agg.get(&vec![taxid, 10, 100]).unwrap();
+            assert_eq!(bucket.unique_count, 1);
+            assert_eq!(bucket.nonunique_count, 4);
+            assert_eq!(bucket.base_count, 400);
+            assert_eq!(bucket.sum_alignment_length, 100.0);
+        }
+        let genus = agg.get(&vec![10, 100]).unwrap();
+        assert_eq!(genus.unique_count, 2);
+        assert_eq!(genus.nonunique_count, 8);
+    }
+
+    #[test]
+    fn test_nt_cluster_lookup_rescues_singleton() {
+        let clusters = nt_cluster_test_map(&[("read", 1)]);
+        let mut agg = AHashMap::new();
+        nt_cluster_test_record("read/2", 1, "NT", &clusters, &mut agg).unwrap();
+        assert_eq!(agg.get(&vec![1, 10, 100]).unwrap().nonunique_count, 1);
+    }
+
+    #[test]
+    fn test_nt_cluster_lookup_missing_keys_error_without_aggregation() {
+        let clusters = nt_cluster_test_map(&[("read", 4)]);
+        for id in ["missing", "missing/1", "missing/2", "read/1/1", "read/3", "read.1"] {
+            let mut agg = AHashMap::new();
+            let error = nt_cluster_test_record(id, 1, "NT", &clusters, &mut agg)
+                .unwrap_err().to_string();
+            assert!(error.contains(id), "{}", error);
+            assert!(error.contains("NT"), "{}", error);
+            assert!(agg.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_nt_cluster_lookup_nr_exact_weight_unchanged() {
+        let clusters = nt_cluster_test_map(&[("read", 3)]);
+        let mut agg = AHashMap::new();
+        nt_cluster_test_record("read", 1, "NR", &clusters, &mut agg).unwrap();
+        let bucket = agg.get(&vec![1, 10, 100]).unwrap();
+        assert_eq!(bucket.unique_count, 1);
+        assert_eq!(bucket.nonunique_count, 3);
+        assert_eq!(bucket.base_count, 300);
+    }
+
 }
