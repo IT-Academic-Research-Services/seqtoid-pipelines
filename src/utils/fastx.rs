@@ -4224,6 +4224,37 @@ pub async fn collect_hit_summary_to_accession_map_concurrent(
 }
 
 
+/// Assign mate IDs only at the short-read caller boundary. Generic readers stay unchanged.
+/// Existing correct suffixes are preserved; contradictory mate suffixes fail.
+pub async fn short_read_mate_ids(
+    input: ReceiverStream<ParseOutput>, mate: u8, buffer_size: usize,
+) -> Result<(ReceiverStream<ParseOutput>, Vec<JoinHandle<Result<()>>>)> {
+    if mate != 1 && mate != 2 { return Err(anyhow!("Invalid mate {}", mate)); }
+    let (parsed, parser_task) = parse_byte_stream_to_fastq(input.into_inner(), buffer_size, 60).await?;
+    let (tx, rx) = mpsc::channel(buffer_size.max(1));
+    let task = tokio::spawn(async move {
+        let mut stream = ReceiverStream::new(parsed);
+        while let Some(item) = stream.next().await {
+            let ParseOutput::Fastq(SequenceRecord::Fastq { id, desc, seq, qual }) = item else {
+                return Err(anyhow!("Expected parsed FASTQ at short-read mate boundary"));
+            };
+            let suffix = format!("/{}", mate);
+            let id = if id.ends_with(&suffix) { id } else {
+                if id.ends_with("/1") || id.ends_with("/2") {
+                    return Err(anyhow!("Contradictory mate suffix: {} in R{}", id, mate));
+                }
+                format!("{}{}", id, suffix)
+            };
+            tx.send(ParseOutput::Fastq(SequenceRecord::Fastq { id, desc, seq, qual }))
+                .await.map_err(|_| anyhow!("Short-read mate-ID receiver dropped"))?;
+        }
+        Ok(())
+    });
+    Ok((ReceiverStream::new(rx), vec![parser_task, task]))
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5033,5 +5064,25 @@ PPPP
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod short_read_mate_boundary_tests {
+    use super::*;
+    #[tokio::test]
+    async fn suffix_boundary_preserves_sequence_and_quality() {
+        for (mate, input_id, expected) in [(1, "r", "r/1"), (2, "r", "r/2"), (1, "r/1", "r/1")] {
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(ParseOutput::Bytes(Bytes::from(format!("@{}\nACGT\n+\nIJKL\n", input_id)))).await.unwrap();
+            drop(tx);
+            let (mut stream, tasks) = short_read_mate_ids(ReceiverStream::new(rx), mate, 4).await.unwrap();
+            let ParseOutput::Fastq(record) = stream.next().await.unwrap() else { panic!("Expected FASTQ") };
+            assert_eq!(record.id(), expected);
+            assert_eq!(record.seq().as_ref(), b"ACGT");
+            assert_eq!(record.qual().as_ref(), b"IJKL");
+            assert!(stream.next().await.is_none());
+            for task in tasks { task.await.unwrap().unwrap(); }
+        }
     }
 }

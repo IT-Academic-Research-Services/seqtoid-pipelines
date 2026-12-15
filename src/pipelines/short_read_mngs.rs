@@ -65,8 +65,9 @@ use crate::utils::blast::{
     generate_taxon_count_json_from_m8, generate_taxon_counts, merge_aggregations,
     process_record_pair, read_id_from_m8_line, shard_for_read_id, sort_m8_by_read_id,
     summarize_m8_hits, combine_taxon_counts, AggBucket, ContigSummaryEntry, M8Record, SpeciesAlignmentResults,
-    TaxonCount,
+    TaxonCount, read_cluster_size
 };
+
 use crate::utils::command::blastn::BlastnConfig;
 use crate::utils::command::blastx::BlastxConfig;
 use crate::utils::command::bowtie2::{bowtie2_index_prep, Bowtie2Config};
@@ -5461,20 +5462,7 @@ async fn generate_annotated_fasta(
             //
             // Copy the size out before any await so the DashMap guard
             // is not held across an asynchronous send.
-            let dup_count = {
-                let cluster = duplicate_clusters
-                    .get(&rep_id)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "generate_annotated_fasta: invariant violation: \
-                             unidentified representative '{}' is missing \
-                             from duplicate_clusters",
-                            rep_id
-                        )
-                    })?;
-
-                cluster.size
-            };
+            let dup_count = read_cluster_size(duplicate_clusters.as_ref(), &rep_id)?;
 
             // One copy of each deduplicated representative goes to the
             // unique-unidentified output.
@@ -7019,10 +7007,7 @@ async fn summarize_hits(
                 {
                     tr.fetch_add(1, AtomicOrdering::Relaxed);
 
-                    let cluster_size: u64 = dup_clusters
-                        .get(&read_id)
-                        .map(|e| e.value().size)
-                        .unwrap_or(1);
+                    let cluster_size: u64 = read_cluster_size(dup_clusters.as_ref(), &read_id)?;
 
                     local_read_dict.insert(
                         read_id.clone(),
@@ -7482,10 +7467,7 @@ async fn generate_contig_summary_json(
                 continue;
             }
 
-            let cluster_size = duplicate_clusters
-                .get(read_id.as_str())
-                .map(|e| e.value().size)
-                .unwrap_or(1u64);
+            let cluster_size = read_cluster_size(duplicate_clusters.as_ref(), read_id.as_str())?;
 
             let sp = species_summary
                 .entry(species_taxid)
@@ -9987,6 +9969,23 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         duplicate_clusters: duplicate_clusters_task,
         pre_dedup_interleaved,
     } = outputs;
+
+    // Short-read-only ID boundary: upstream accounting and AMR remain unchanged.
+    // Both alignment databases and annotation consume these same checkpoints.
+    let (non_host_r1, non_host_r2) = if paired {
+        let (r1, mut tasks1) = crate::utils::fastx::short_read_mate_ids(
+            non_host_r1, 1, config.base_buffer_size.max(1),
+        ).await.map_err(PipelineError::Other)?;
+        let r2_input = non_host_r2.ok_or_else(|| PipelineError::Other(anyhow!("Missing paired R2 stream")))?;
+        let (r2, mut tasks2) = crate::utils::fastx::short_read_mate_ids(
+            r2_input, 2, config.base_buffer_size.max(1),
+        ).await.map_err(PipelineError::Other)?;
+        cleanup_tasks.append(&mut tasks1);
+        cleanup_tasks.append(&mut tasks2);
+        (r1, Some(r2))
+    } else {
+        (non_host_r1, non_host_r2)
+    };
 
     // The normal short-read pipeline requires separate R1/R2 pre-dedup
     // checkpoint files. Keep that representation change here, at the

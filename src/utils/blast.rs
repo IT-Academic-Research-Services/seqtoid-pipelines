@@ -568,6 +568,21 @@ pub struct TaxonCount {
     pub source_count_type: Option<Vec<String>>,
 }
 
+/// Exact cluster keys take precedence; mate suffixes affect lookup only.
+pub fn read_cluster_size(
+    clusters: &DashMap<String, ClusterInfo>, read_id: &str,
+) -> Result<u64> {
+    if let Some(entry) = clusters.get(read_id) {
+        return Ok(entry.value().size);
+    }
+    if let Some(base) = read_id.strip_suffix("/1").or_else(|| read_id.strip_suffix("/2")) {
+        if let Some(entry) = clusters.get(base) {
+            return Ok(entry.value().size);
+        }
+    }
+    Err(anyhow!("Read ID not found in duplicate cluster sizes dict: {}", read_id))
+}
+
 /// Processes a pair of m8 hit and hit summary records and updates the aggregation map.
 ///
 /// # Arguments
@@ -654,10 +669,7 @@ pub fn process_record_pair(
         return Ok(());
     }
 
-    let cluster_size = duplicate_clusters
-        .get(read_id)
-        .map(|e| e.value().size)
-        .unwrap_or(1);
+    let cluster_size = read_cluster_size(duplicate_clusters, read_id)?;
 
     let mut agg_key = cleaned;
     while !agg_key.is_empty() {
@@ -1835,10 +1847,7 @@ pub async fn generate_taxon_count_json_from_m8(
                     continue;
                 }
 
-                let cluster_size = duplicate_clusters
-                    .get(read_id)
-                    .map(|e| e.value().size)
-                    .unwrap_or(1);
+                let cluster_size = read_cluster_size(duplicate_clusters.as_ref(), read_id)?;
 
                 // Aggregate up the tree (chomp lowest rank each step)
                 let mut agg_key: Vec<i32> = cleaned.to_vec();
@@ -3249,7 +3258,7 @@ mod tests {
             "NT",
             None,
         )
-        .expect("process_record_pair should not fail");
+            .expect("process_record_pair should not fail");
 
         assert!(agg.is_empty());
     }
@@ -3259,6 +3268,7 @@ mod tests {
         let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::default();
         let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::default();
         let duplicate_clusters: DashMap<String, ClusterInfo> = DashMap::new();
+        duplicate_clusters.insert("read1".into(), ClusterInfo { size: 1, members: vec!["read1".into()] });
         let should_keep = |_: &[i32]| true;
 
         let hit = b"read1\t1\t1\t0\t1\t10\t100";
@@ -3274,7 +3284,7 @@ mod tests {
             "NT",
             None,
         )
-        .expect("process_record_pair should succeed");
+            .expect("process_record_pair should succeed");
 
         assert!(!agg.is_empty());
         let bucket = agg.values().next().unwrap();
@@ -3289,6 +3299,7 @@ mod tests {
         let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::default();
         let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::default();
         let duplicate_clusters: DashMap<String, ClusterInfo> = DashMap::new();
+        duplicate_clusters.insert("read1".into(), ClusterInfo { size: 1, members: vec!["read1".into()] });
         let should_keep = |_: &[i32]| true;
 
         let hit = b"read1\t1\t1\t0\t1\t10\t100";
@@ -3304,7 +3315,7 @@ mod tests {
             "merged_NT_NR",
             Some("NR"),
         )
-        .expect("process_record_pair should succeed");
+            .expect("process_record_pair should succeed");
 
         let bucket = agg.values().next().unwrap();
         assert_eq!(bucket.base_count, 100);
@@ -3426,5 +3437,22 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], b"read1\tACC1\n".to_vec());
         assert_eq!(lines[1], b"read2\tACC2\n".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod mate_cluster_tests {
+    use super::*;
+    #[test]
+    fn exact_then_terminal_mate_lookup_and_missing_error() {
+        let clusters = DashMap::new();
+        clusters.insert("r".into(), ClusterInfo { size: 7, members: vec![] });
+        assert_eq!(read_cluster_size(&clusters, "r").unwrap(), 7);
+        assert_eq!(read_cluster_size(&clusters, "r/1").unwrap(), 7);
+        assert_eq!(read_cluster_size(&clusters, "r/2").unwrap(), 7);
+        clusters.insert("r/1".into(), ClusterInfo { size: 3, members: vec![] });
+        assert_eq!(read_cluster_size(&clusters, "r/1").unwrap(), 3);
+        assert!(read_cluster_size(&clusters, "missing/1").is_err());
+        assert!(read_cluster_size(&clusters, "r.1").is_err());
     }
 }
