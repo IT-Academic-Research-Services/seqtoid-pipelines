@@ -10563,6 +10563,17 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
             .next()
             .ok_or(PipelineError::EmptyStream)?,
     );
+    let nt_pairs_blast = if std::env::var("SEQTOID_STOP_AFTER_INITIAL").as_deref() == Ok("1") {
+        let mut input = nt_pairs_blast;
+        cleanup_tasks.push(tokio::spawn(async move {
+            while input.next().await.is_some() {}
+            Ok::<(), anyhow::Error>(())
+        }));
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        ReceiverStream::new(rx)
+    } else { nt_pairs_blast };
+
     let nt_pairs_taxid_initial = ReceiverStream::new(
         nt_pair_rxs
             .next()
@@ -10787,6 +10798,17 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         ReceiverStream::new(nr_pair_rxs_iter.next().ok_or(PipelineError::EmptyStream)?);
     let nr_pairs_blast =
         ReceiverStream::new(nr_pair_rxs_iter.next().ok_or(PipelineError::EmptyStream)?);
+    let nr_pairs_blast = if std::env::var("SEQTOID_STOP_AFTER_INITIAL").as_deref() == Ok("1") {
+        let mut input = nr_pairs_blast;
+        cleanup_tasks.push(tokio::spawn(async move {
+            while input.next().await.is_some() {}
+            Ok::<(), anyhow::Error>(())
+        }));
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        ReceiverStream::new(rx)
+    } else { nr_pairs_blast };
+
     let nr_pairs_taxid_initial =
         ReceiverStream::new(nr_pair_rxs_iter.next().ok_or(PipelineError::EmptyStream)?);
     let nr_pairs_artifact =
@@ -11093,6 +11115,46 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
     // *******************
     // Post-processing
     // *******************
+
+    // Opt-in validation checkpoint: no assembly or reference preparation.
+    if std::env::var("SEQTOID_STOP_AFTER_INITIAL").as_deref() == Ok("1") {
+        cleanup_tasks.push(write_fasta_stream_to_file(
+            ReceiverStream::new(initial_taxid_mapped_rx),
+            out_dir.join("taxid_annot_mapped_only.fasta"), config.clone(),
+            StreamDataType::JustBytes, "validation_initial_taxid_mapped",
+        ));
+        cleanup_tasks.push(write_fasta_stream_to_file(
+            ReceiverStream::new(initial_taxid_combined_rx),
+            out_dir.join("taxid_annot.fasta"), config.clone(),
+            StreamDataType::JustBytes, "validation_initial_taxid_combined",
+        ));
+        let nt_counts = nt_counts_task.await
+            .map_err(|e| PipelineError::Other(anyhow!("NT count task: {}", e)))??;
+        let nr_counts = nr_counts_task.await
+            .map_err(|e| PipelineError::Other(anyhow!("NR count task: {}", e)))??;
+        tokio::fs::write(out_dir.join("gsnap_counts_with_dcr.json"), serde_json::to_vec(&nt_counts).map_err(|e| PipelineError::Other(e.into()))?)
+            .await.map_err(|e| PipelineError::Other(e.into()))?;
+        tokio::fs::write(out_dir.join("rapsearch2_counts_with_dcr.json"), serde_json::to_vec(&nr_counts).map_err(|e| PipelineError::Other(e.into()))?)
+            .await.map_err(|e| PipelineError::Other(e.into()))?;
+        // Check summary tasks as well as all registered upstream/annotation writers.
+        let _ = nt_hit_summary_handle.await
+            .map_err(|e| PipelineError::Other(anyhow!("NT summary task: {}", e)))??;
+        let _ = nr_hit_summary_handle.await
+            .map_err(|e| PipelineError::Other(anyhow!("NR summary task: {}", e)))??;
+        for task in cleanup_tasks {
+            task.await.map_err(|e| PipelineError::Other(anyhow!("Validation cleanup task: {}", e)))??;
+        }
+        for rx in cleanup_receivers {
+            rx.await.map_err(|e| PipelineError::Other(anyhow!("Validation completion receiver: {}", e)))??;
+        }
+        annotated_done_rx.await.map_err(|e| PipelineError::Other(e.into()))??;
+        unidentified_done_rx.await.map_err(|e| PipelineError::Other(e.into()))??;
+        tokio::fs::write(out_dir.join("INITIAL_VALIDATION_COMPLETE"),
+                         b"Initial outputs completed; assembly skipped. NOT a parity PASS.\n")
+            .await.map_err(|e| PipelineError::Other(e.into()))?;
+        info!("INITIAL_VALIDATION_COMPLETE: {} (assembly skipped; parity not yet checked)", out_dir.display());
+        return Ok(());
+    }
 
     // Assembly stats
     let assembly_out_dir = out_dir.join("assembly");
