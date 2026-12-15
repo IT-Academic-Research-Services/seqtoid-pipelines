@@ -87,7 +87,7 @@ use crate::utils::fastx::{
     generate_taxid_fasta, generate_taxid_locator, parse_byte_stream_to_fastq, raw_read_count,
     read_fasta, read_fastq, stream_record_counter, write_combined_fastq,
     write_fasta_stream_to_file, SequenceRecord, chunk_paired_fastq, generate_annotated_fasta_stream,
-    UNMAPPED_HEADER_PREFIX, StreamRecordStats, collect_hit_summary_to_accession_map_concurrent,
+    UNMAPPED_HEADER_PREFIX, StreamRecordStats,
     load_taxid_hit_maps
 };
 use crate::utils::file::{
@@ -9373,6 +9373,67 @@ async fn mmseqs_non_host_align(
     Ok((m8_rx, cleanup_tasks, cleanup_receivers, vec![temp_dir]))
 }
 
+/// Build initial annotation maps from called deduped M8 rows using Phase 1's
+/// annotation validity predicate. Preserve exact query IDs and subject accessions;
+/// do not normalize IDs or infer mate identity. Counting streams are unaffected.
+async fn collect_initial_annotation_m8_accession_map(
+    mut stream: ReceiverStream<ReducedRead>,
+) -> Result<AHashMap<String, String>> {
+    let mut map = AHashMap::with_capacity(1_000_000);
+    let mut rejected = 0u64;
+
+    while let Some(pair) = stream.next().await {
+        let text = std::str::from_utf8(&pair.dedup)
+            .context("Initial annotation: deduped M8 is not UTF-8")?;
+
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+
+            let fields: Vec<&str> = line.split('\t').collect();
+            anyhow::ensure!(
+                fields.len() >= 12,
+                "Initial annotation: expected at least 12 M8 fields, got {}",
+                fields.len()
+            );
+
+            let pident: f64 = fields[2]
+                .parse()
+                .context("Initial annotation: invalid M8 pident")?;
+            let length: i64 = fields[3]
+                .parse()
+                .context("Initial annotation: invalid M8 alignment length")?;
+            let evalue: f64 = fields[10]
+                .parse()
+                .context("Initial annotation: invalid M8 evalue")?;
+
+            let valid = length >= 0
+                && pident > -0.25
+                && pident < 100.25
+                && !evalue.is_nan()
+                && evalue <= 1.0;
+
+            if !valid {
+                rejected += 1;
+                continue;
+            }
+
+            // Phase 1 dictionary semantics: the last valid row wins.
+            // Use M8 sseqid
+            map.insert(fields[0].to_owned(), fields[1].to_owned());
+        }
+    }
+
+    info!(
+        "Initial annotation M8 map: {} keys, {} invalid rows excluded",
+        map.len(),
+        rejected
+    );
+
+    Ok(map)
+}
+
 async fn collect_m8_accession_map(
     mut stream: ReceiverStream<ReducedRead>,
 ) -> Result<AHashMap<String, String>> {
@@ -10642,7 +10703,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
     info!("[run] NT pair wiring complete");
     info!("[run] nt_pairs_taxon      -> generate_taxon_counts");
     info!("[run] nt_pairs_summarize  -> summarize_hits");
-    info!("[run] nt_pairs_initial    -> collect_hit_summary / initial annotate maps");
+    info!("[run] nt_pairs_initial    -> valid deduped M8 / initial annotate maps");
     info!("[run] nt_pairs_blast      -> blast_contigs");
     info!("[run] nt_pairs_taxid      -> generate_taxid_fasta (experimental)");
     info!("[run] nt_pairs_artifact   -> gsnap.deduped.m8 + gsnap.hitsummary.tab");
@@ -10956,11 +11017,12 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
 
     let interleaved_stream = ReceiverStream::new(interleaved_rx);
 
-    // Build the small accession maps for NT/NR in parallel
+    // Build initial annotation maps from called deduped M8 in parallel,
+    // applying Phase 1 annotation's validity predicate only on these branches.
     let (nt_map, nr_map) = tokio::try_join!(
-    collect_hit_summary_to_accession_map_concurrent(config.clone(), nt_pairs_initial),
-    collect_hit_summary_to_accession_map_concurrent(config.clone(), nr_pairs_initial)
-)?;
+        collect_initial_annotation_m8_accession_map(nt_pairs_initial),
+        collect_initial_annotation_m8_accession_map(nr_pairs_initial)
+    )?;
 
     // Generate the annotated FASTA stream
     let (
