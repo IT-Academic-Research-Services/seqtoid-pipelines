@@ -84,7 +84,7 @@ use crate::utils::command::spades::SpadesConfig;
 use crate::utils::command::{check_versions, generate_cli};
 use crate::utils::coverage_viz::generate_coverage_viz;
 use crate::utils::fastx::{
-    generate_taxid_fasta, generate_taxid_locator, parse_byte_stream_to_fastq, raw_read_count,
+    generate_taxid_fasta, generate_initial_taxid_fasta, InitialAnnotatedRecord, generate_taxid_locator, parse_byte_stream_to_fastq, raw_read_count,
     read_fasta, read_fastq, stream_record_counter, write_combined_fastq,
     write_fasta_stream_to_file, SequenceRecord, chunk_paired_fastq, generate_annotated_fasta_stream,
     UNMAPPED_HEADER_PREFIX, StreamRecordStats,
@@ -5418,6 +5418,22 @@ fn initial_nt_accession<'a>(
 
 /// Normalize serialized/structured FASTQ through the existing streaming parser.
 /// Pair state lives across channel chunks, never inside a Rayon byte batch.
+/// Explicit projection at the artifact boundary; no internal key is serialized.
+fn initial_records_to_fasta(
+    mut input: mpsc::Receiver<InitialAnnotatedRecord>,
+    capacity: usize,
+) -> (mpsc::Receiver<ParseOutput>, JoinHandle<Result<()>>) {
+    let (tx, rx) = mpsc::channel(capacity.max(1));
+    let task = tokio::spawn(async move {
+        while let Some(item) = input.recv().await {
+            tx.send(ParseOutput::Fasta(item.record)).await
+                .map_err(|_| anyhow!("Initial FASTA projection receiver dropped"))?;
+        }
+        Ok(())
+    });
+    (rx, task)
+}
+
 async fn generate_initial_annotation_stream(
     config: Arc<RunConfig>,
     input_stream: ReceiverStream<ParseOutput>,
@@ -5426,6 +5442,26 @@ async fn generate_initial_annotation_stream(
     paired: bool,
 ) -> Result<(
     mpsc::Receiver<ParseOutput>,
+    mpsc::Receiver<ParseOutput>,
+    Vec<JoinHandle<Result<()>>>,
+    Vec<oneshot::Receiver<Result<()>>>,
+)> {
+    let cap = (config.base_buffer_size / 4).max(10_000);
+    let (mapped, unidentified, mut tasks, done) = generate_initial_annotation_stream_with_identity(
+        config, input_stream, nt_map, nr_map, paired).await?;
+    let (mapped, projection) = initial_records_to_fasta(mapped, cap);
+    tasks.push(projection);
+    Ok((mapped, unidentified, tasks, done))
+}
+
+async fn generate_initial_annotation_stream_with_identity(
+    config: Arc<RunConfig>,
+    input_stream: ReceiverStream<ParseOutput>,
+    nt_map: AHashMap<String, String>,
+    nr_map: AHashMap<String, String>,
+    paired: bool,
+) -> Result<(
+    mpsc::Receiver<InitialAnnotatedRecord>,
     mpsc::Receiver<ParseOutput>,
     Vec<JoinHandle<Result<()>>>,
     Vec<oneshot::Receiver<Result<()>>>,
@@ -5483,14 +5519,27 @@ async fn generate_initial_annotation_stream(
                 // NR remains exact-only, as before.
                 let nr = nr_map.get(id).map(String::as_str).unwrap_or("");
                 let mapped = !nt.is_empty() || !nr.is_empty();
-                let output = ParseOutput::Fasta(SequenceRecord::Fasta {
+                let record_out = SequenceRecord::Fasta {
                     id: if mapped { format!("NR:{}:NT:{}:{}", nr, nt, id) } else { id.to_owned() },
                     desc: None,
                     seq: record.seq(),
-                });
-                let tx = if mapped { &mapped_tx } else { &unidentified_tx };
-                tx.send(output).await
-                    .map_err(|_| anyhow!("Initial annotation: output receiver dropped"))?;
+                };
+                if mapped {
+                    // Resolve from the accession-map contract, not the hit-summary
+                    // map: summary-only invalid M8 entries must not change precedence.
+                    // Even when no NT accession exists, retain the own-mate key for
+                    // taxid lookup, matching Python's separate summary-based stage.
+                    let nt_read_id = if nt_map.contains_key(id) || mate.is_none()
+                        || id.ends_with("/1") || id.ends_with("/2") {
+                        id.to_owned()
+                    } else { format!("{}/{}", id, mate.unwrap()) };
+                    mapped_tx.send(InitialAnnotatedRecord {
+                        record: record_out, nt_read_id, nr_read_id: id.to_owned(),
+                    }).await.map_err(|_| anyhow!("Initial annotation: mapped receiver dropped"))?;
+                } else {
+                    unidentified_tx.send(ParseOutput::Fasta(record_out)).await
+                        .map_err(|_| anyhow!("Initial annotation: unidentified receiver dropped"))?;
+                }
             }
         }
         let _ = done_tx.send(Ok(()));
@@ -5539,6 +5588,22 @@ async fn generate_initial_annotated_fasta(
     ).await
 }
 
+/// Production initial path: identity remains attached through mapped fanout.
+async fn generate_initial_annotated_fasta_with_identity(
+    config: Arc<RunConfig>, input_stream: ReceiverStream<ParseOutput>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    nt_map: AHashMap<String, String>, nr_map: AHashMap<String, String>,
+    _concurrency: usize, paired: bool,
+) -> Result<(
+    mpsc::Receiver<InitialAnnotatedRecord>, mpsc::Receiver<ParseOutput>,
+    mpsc::Receiver<ParseOutput>, Vec<JoinHandle<Result<()>>>,
+    Vec<oneshot::Receiver<Result<()>>>,
+)> {
+    let (mapped, unidentified, tasks, done) = generate_initial_annotation_stream_with_identity(
+        config.clone(), input_stream, nt_map, nr_map, paired).await?;
+    expand_initial_unidentified(config, duplicate_clusters, mapped, unidentified, tasks, done).await
+}
+
 async fn generate_annotated_fasta_impl(
     config: Arc<RunConfig>,
     input_stream: ReceiverStream<ParseOutput>,
@@ -5573,6 +5638,21 @@ async fn generate_annotated_fasta_impl(
         ).await?,
     };
 
+    expand_initial_unidentified(config, duplicate_clusters, mapped_rx,
+        generic_unidentified_rx, cleanup_tasks, cleanup_receivers).await
+}
+
+async fn expand_initial_unidentified<T>(
+    config: Arc<RunConfig>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    mapped_rx: mpsc::Receiver<T>,
+    generic_unidentified_rx: mpsc::Receiver<ParseOutput>,
+    mut cleanup_tasks: Vec<JoinHandle<Result<()>>>,
+    mut cleanup_receivers: Vec<oneshot::Receiver<Result<()>>>,
+) -> Result<(
+    mpsc::Receiver<T>, mpsc::Receiver<ParseOutput>, mpsc::Receiver<ParseOutput>,
+    Vec<JoinHandle<Result<()>>>, Vec<oneshot::Receiver<Result<()>>>,
+)> {
     let channel_cap = (config.base_buffer_size / 4).max(10_000);
 
     let (expanded_tx, expanded_rx) = mpsc::channel(channel_cap);
@@ -11179,7 +11259,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         unique_unidentified_rx,
         mut annot_tasks,
         mut annot_rxs,
-    ) = generate_initial_annotated_fasta(
+    ) = generate_initial_annotated_fasta_with_identity(
         config.clone(),
         interleaved_stream,
         duplicate_clusters.clone(),
@@ -11236,6 +11316,10 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         .next()
         .ok_or(PipelineError::EmptyStream)?;
 
+    let (initial_annotated_file_stream, projection_task) = initial_records_to_fasta(
+        initial_annotated_file_stream, (config.base_buffer_size / 4).max(10_000));
+    cleanup_tasks.push(projection_task);
+
     let (unidentified_rxs, unidentified_done_rx) = fanout_to_channels(
         ReceiverStream::new(unidentified_rx),
         2,
@@ -11258,7 +11342,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         initial_taxid_mapped_rx,
         initial_taxid_combined_rx,
         initial_taxid_main_task,
-    ) = generate_taxid_fasta(
+    ) = generate_initial_taxid_fasta(
         config.clone(),
         ReceiverStream::new(initial_annotated_taxon_stream),
         ReceiverStream::new(initial_unidentified_taxon_stream),
@@ -13069,4 +13153,45 @@ mod initial_mate_nt_join_tests {
         }
         Ok(())
     }
+    #[tokio::test]
+    async fn initial_identity_keys_are_explicit_and_headers_unchanged() -> Result<()> {
+        for (paired, input, expected) in [
+            (true, "@x\nAC\n+\nII\n@x\nAC\n+\nII\n", vec![
+                ("NR:nr:NT:one:x", "x/1", "x"),
+                ("NR:nr:NT:two:x", "x/2", "x"),
+            ]),
+            (true, "@e\nAC\n+\nII\n@e\nAC\n+\nII\n", vec![
+                ("NR:nr:NT:exact:e", "e", "e"),
+                ("NR:nr:NT:exact:e", "e", "e"),
+            ]),
+            (true, "@x/1\nAC\n+\nII\n@x/2\nAC\n+\nII\n", vec![
+                ("NR::NT:one:x/1", "x/1", "x/1"),
+                ("NR::NT:two:x/2", "x/2", "x/2"),
+            ]),
+            (false, "@x\nAC\n+\nII\n", vec![("NR:nr:NT::x", "x", "x")]),
+        ] {
+            let (tx,rx)=mpsc::channel(1);
+            tx.send(ParseOutput::Bytes(Bytes::copy_from_slice(input.as_bytes()))).await?;
+            drop(tx);
+            let nt=AHashMap::from_iter([
+                ("x/1".to_owned(),"one".to_owned()), ("x/2".to_owned(),"two".to_owned()),
+                ("e".to_owned(),"exact".to_owned()), ("e/1".to_owned(),"wrong".to_owned()),
+                ("e/2".to_owned(),"wrong".to_owned()),
+            ]);
+            let nr=AHashMap::from_iter([("x".to_owned(),"nr".to_owned()),("e".to_owned(),"nr".to_owned())]);
+            let (mut mapped,unid,tasks,done)=generate_initial_annotation_stream_with_identity(
+                create_test_run_config(),ReceiverStream::new(rx),nt,nr,paired).await?;
+            let unid_task=tokio::spawn(collect(unid));
+            let mut actual=Vec::new();
+            while let Some(item)=mapped.recv().await {
+                assert_eq!(item.record.seq().as_ref(),b"AC");
+                actual.push((item.record.id().to_owned(),item.nt_read_id,item.nr_read_id));
+            }
+            assert_eq!(actual,expected.into_iter().map(|(a,b,c)|(a.to_owned(),b.to_owned(),c.to_owned())).collect::<Vec<_>>());
+            assert!(unid_task.await?.is_empty());
+            for task in tasks {task.await??;} for rx in done {rx.await??;}
+        }
+        Ok(())
+    }
+
 }

@@ -2358,9 +2358,61 @@ pub fn load_taxid_hit_maps(
     )
 }
 
+/// Initial-only envelope. Lookup keys are internal and never serialized into FASTA.
+#[derive(Clone, Debug)]
+pub struct InitialAnnotatedRecord {
+    pub record: SequenceRecord,
+    pub nt_read_id: String,
+    pub nr_read_id: String,
+}
+
+#[derive(Debug)]
+enum TaxidMappedInput {
+    Legacy(ParseOutput),
+    Initial(InitialAnnotatedRecord),
+}
+impl From<ParseOutput> for TaxidMappedInput {
+    fn from(value: ParseOutput) -> Self { Self::Legacy(value) }
+}
+impl From<InitialAnnotatedRecord> for TaxidMappedInput {
+    fn from(value: InitialAnnotatedRecord) -> Self { Self::Initial(value) }
+}
+
 pub async fn generate_taxid_fasta(
     config: Arc<RunConfig>,
     mapped_contigs_stream: ReceiverStream<ParseOutput>,
+    unidentified_contigs_stream: ReceiverStream<ParseOutput>,
+    nt_hits_rx: mpsc::Receiver<Arc<AHashMap<String, (Taxid, i32)>>>,
+    nr_hits_rx: mpsc::Receiver<Arc<AHashMap<String, (Taxid, i32)>>>,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+) -> Result<(
+    mpsc::Receiver<ParseOutput>, // mapped with taxid headers
+    mpsc::Receiver<ParseOutput>, // combined (mapped + conformed unmapped)
+    JoinHandle<Result<()>>,      // main_task
+)> {
+    generate_taxid_fasta_impl(config, mapped_contigs_stream, unidentified_contigs_stream,
+        nt_hits_rx, nr_hits_rx, lineage_map).await
+}
+
+pub async fn generate_initial_taxid_fasta(
+    config: Arc<RunConfig>,
+    mapped_contigs_stream: ReceiverStream<InitialAnnotatedRecord>,
+    unidentified_contigs_stream: ReceiverStream<ParseOutput>,
+    nt_hits_rx: mpsc::Receiver<Arc<AHashMap<String, (Taxid, i32)>>>,
+    nr_hits_rx: mpsc::Receiver<Arc<AHashMap<String, (Taxid, i32)>>>,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+) -> Result<(
+    mpsc::Receiver<ParseOutput>, // mapped with taxid headers
+    mpsc::Receiver<ParseOutput>, // combined (mapped + conformed unmapped)
+    JoinHandle<Result<()>>,      // main_task
+)> {
+    generate_taxid_fasta_impl(config, mapped_contigs_stream, unidentified_contigs_stream,
+        nt_hits_rx, nr_hits_rx, lineage_map).await
+}
+
+async fn generate_taxid_fasta_impl<T>(
+    config: Arc<RunConfig>,
+    mapped_contigs_stream: ReceiverStream<T>,
     unidentified_contigs_stream: ReceiverStream<ParseOutput>,
     mut nt_hits_rx: mpsc::Receiver<Arc<AHashMap<String, (Taxid, i32)>>>,
     mut nr_hits_rx: mpsc::Receiver<Arc<AHashMap<String, (Taxid, i32)>>>,
@@ -2369,7 +2421,9 @@ pub async fn generate_taxid_fasta(
     mpsc::Receiver<ParseOutput>, // mapped with taxid headers
     mpsc::Receiver<ParseOutput>, // combined (mapped + conformed unmapped)
     JoinHandle<Result<()>>,      // main_task
-)> {
+)>
+where T: Into<TaxidMappedInput> + Send + 'static,
+{
     let mapped_cap = (config.base_buffer_size / 4).max(65_536);
     let combined_cap = (config.base_buffer_size / 2).max(131_072);
 
@@ -2405,7 +2459,7 @@ pub async fn generate_taxid_fasta(
         // ── mapped / annotated reads ──
         {
             let (batch_tx, batch_rx) =
-                mpsc::channel::<Vec<SequenceRecord>>(concurrency * 2);
+                mpsc::channel::<Vec<InitialAnnotatedRecord>>(concurrency * 2);
 
             let batch_rx =
                 Arc::new(tokio::sync::Mutex::new(batch_rx));
@@ -2432,27 +2486,22 @@ pub async fn generate_taxid_fasta(
                             break;
                         };
 
-                        for rec in batch {
+                        for item in batch {
+                            let rec = item.record;
                             let annotated_id = rec.id();
-
-                            let read_id = annotated_id
-                                .splitn(5, ':')
-                                .nth(4)
-                                .unwrap_or(annotated_id)
-                                .to_string();
 
                             let nr_lineage =
                                 get_valid_lineage(
                                     nr_hits.as_ref(),
                                     lineage_map.as_ref(),
-                                    &read_id,
+                                    &item.nr_read_id,
                                 );
 
                             let nt_lineage =
                                 get_valid_lineage(
                                     nt_hits.as_ref(),
                                     lineage_map.as_ref(),
-                                    &read_id,
+                                    &item.nt_read_id,
                                 );
 
                             let new_header = format!(
@@ -2516,32 +2565,19 @@ pub async fn generate_taxid_fasta(
             while let Some(item) =
                 mapped_stream.next().await
             {
-                match item {
-                    ParseOutput::Fasta(rec) => {
-                        current_batch.push(rec);
-
-                        if current_batch.len()
-                            >= BATCH_SIZE
-                        {
-                            batch_tx
-                                .send(std::mem::take(
-                                    &mut current_batch,
-                                ))
-                                .await
-                                .map_err(|_| {
-                                    anyhow!(
-                                        "batch_tx dropped during mapped processing"
-                                    )
-                                })?;
-                        }
+                let resolved = match item.into() {
+                    TaxidMappedInput::Initial(item) => item,
+                    TaxidMappedInput::Legacy(ParseOutput::Fasta(record)) => {
+                        let read_id = record.id().splitn(5, ':').nth(4)
+                            .unwrap_or(record.id()).to_owned();
+                        InitialAnnotatedRecord { record, nt_read_id: read_id.clone(), nr_read_id: read_id }
                     }
-
-                    other => {
-                        return Err(anyhow!(
-                            "Unexpected item in mapped stream: {:?}",
-                            other
-                        ));
-                    }
+                    other => return Err(anyhow!("Unexpected item in mapped stream: {:?}", other)),
+                };
+                current_batch.push(resolved);
+                if current_batch.len() >= BATCH_SIZE {
+                    batch_tx.send(std::mem::take(&mut current_batch)).await
+                        .map_err(|_| anyhow!("batch_tx dropped during mapped processing"))?;
                 }
             }
 
