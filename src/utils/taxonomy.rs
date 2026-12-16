@@ -322,7 +322,7 @@ pub async fn build_accession2taxid_db(
                                 &mut batch,
                                 Vec::with_capacity(1000),
                             ))
-                            .map_err(|_| anyhow!("Channel closed"))?;
+                                .map_err(|_| anyhow!("Channel closed"))?;
                         }
                     }
                     if !batch.is_empty() {
@@ -331,7 +331,7 @@ pub async fn build_accession2taxid_db(
                     }
                     Ok(())
                 })
-                .await?;
+                    .await?;
 
                 if let Err(e) = res {
                     return Err(e);
@@ -470,9 +470,9 @@ pub async fn build_should_keep_filter(
     };
 
     Ok(move |hits: &[i32]| {
-        let is_blacklisted = hits.iter().any(|&t| t > 0 && taxids_to_remove.contains(&t));
+        let is_blacklisted = hits.iter().any(|&t| t >= 0 && taxids_to_remove.contains(&t));
         let is_whitelisted = if let Some(keep) = &taxids_to_keep {
-            hits.iter().any(|&t| t > 0 && keep.contains(&t))
+            hits.iter().any(|&t| t >= 0 && keep.contains(&t))
         } else {
             true
         };
@@ -673,7 +673,7 @@ pub async fn get_top_m8_nr(
             continue;
         }
         lines_in += 1;
-        
+
         let m8 = match M8Record::parse_line_nr(line) {
             Ok(m) => m,
             Err(e) => {
@@ -1243,7 +1243,7 @@ mod tests {
             Some(whitelist.clone()),
             Some(blacklist.clone()),
         )
-        .await?;
+            .await?;
 
         assert!(keep(&[333]));
         assert!(keep(&[444, 999]));
@@ -1320,15 +1320,15 @@ mod python_lineage_parity {
     #[test]
     fn lineage_matches_uploaded_python_oracle() {
         for (index, line) in include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/lineage_python_oracle.tsv")).lines().enumerate() {
+        "/tests/fixtures/lineage_python_oracle.tsv")).lines().enumerate() {
             let v: Vec<i32> = line.split('\t').map(|s| s.parse().unwrap()).collect();
             let expected = &v[5..8];
             assert_eq!(validate_taxid_lineage(&v[..3], v[3], v[4]), expected,
-                "Python oracle case {}", index);
+                       "Python oracle case {}", index);
             let hits = AHashMap::from_iter([("read".to_string(), (v[3], v[4]))]);
             let map = AHashMap::from_iter([(v[3], [v[0], v[1], v[2]])]);
             assert_eq!(get_valid_lineage(&hits, &map, "read").as_slice(), expected,
-                "FASTA lookup oracle case {}", index);
+                       "FASTA lookup oracle case {}", index);
         }
     }
 
@@ -1346,6 +1346,80 @@ mod python_lineage_parity {
             assert_eq!(get_valid_lineage(&hits, &map, "read"), expected);
         }
         assert_eq!(get_valid_lineage(&AHashMap::new(), &map, "absent"),
-            [-100, -200, -300]);
+                   [-100, -200, -300]);
+    }
+}
+
+
+#[cfg(test)]
+mod filter_zero_taxid_regression {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn zero_blacklist_and_deuterostome_apply_at_every_rank() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("remove.txt");
+        std::fs::write(&path, "0\n-1\n")?;
+        for deuterostome in [false, true] {
+            let filter = build_should_keep_filter(
+                if deuterostome { Some(path.clone()) } else { None },
+                None,
+                if deuterostome { None } else { Some(path.clone()) },
+            ).await?;
+            for lineage in [[0, -200, -300], [-100, 0, -300], [-100, -200, 0]] {
+                assert!(!filter(&lineage), "zero must be removed: {:?}", lineage);
+            }
+            assert!(filter(&[-1, -200, -300]), "negative list entries remain ignored");
+            assert!(filter(&[562, 561, 543]));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn zero_whitelist_applies_at_every_rank_but_negatives_do_not() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, "0\n-1\n")?;
+        let filter = build_should_keep_filter(None, Some(path), None).await?;
+        for lineage in [[0, -200, -300], [-100, 0, -300], [-100, -200, 0]] {
+            assert!(filter(&lineage), "zero must satisfy whitelist: {:?}", lineage);
+        }
+        assert!(!filter(&[-1, -200, -300]));
+        assert!(!filter(&[562, 561, 543]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blacklist_wins_over_zero_or_positive_whitelist() -> Result<()> {
+        let dir = tempdir()?;
+        let keep = dir.path().join("keep.txt");
+        let remove = dir.path().join("remove.txt");
+        std::fs::write(&keep, "0\n562\n9605\n9606\n")?;
+        std::fs::write(&remove, "0\n")?;
+        let filter = build_should_keep_filter(None, Some(keep), Some(remove)).await?;
+        assert!(!filter(&[0, -200, -300]));
+        assert!(!filter(&[0, 562, 1]));
+        assert!(filter(&[562, -200, -300]));
+        for human in [9605, 9606] {
+            for lineage in [[human, 562, 1], [562, human, 1], [562, 1, human]] {
+                assert!(!filter(&lineage), "human exclusion must override whitelist");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_lists_preserves_defaults_and_human_exclusion() -> Result<()> {
+        let filter = build_should_keep_filter(None, None, None).await?;
+        assert!(filter(&[0, -200, -300]));
+        assert!(filter(&[-100, -200, -300]));
+        assert!(filter(&[562, 561, 543]));
+        for human in [9605, 9606] {
+            for lineage in [[human, -200, -300], [-100, human, -300], [-100, -200, human]] {
+                assert!(!filter(&lineage));
+            }
+        }
+        Ok(())
     }
 }
