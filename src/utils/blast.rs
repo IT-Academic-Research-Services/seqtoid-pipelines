@@ -3573,3 +3573,42 @@ mod python_lineage_count_parity {
         }
     }
 }
+
+#[cfg(test)]
+mod duplicate_weighted_count_policy {
+    use super::*;
+
+    #[test]
+    fn reports_weighted_count_without_reweighting_metrics() {
+        assert!(READ_COUNTING_MODE == ReadCountingMode::CountAll);
+        for db in ["NT", "NR", "merged_NT_NR"] {
+            for key in [vec![11, 22, 33], vec![22, 33], vec![33]] {
+                for (unique, weighted) in [(3u64, 12u64), (3, 3)] {
+                    let mut bucket = AggBucket::default();
+                    bucket.unique_count = unique;
+                    bucket.nonunique_count = weighted;
+                    bucket.base_count = 987;
+                    bucket.sum_percent_identity = 270.0;
+                    bucket.sum_alignment_length = 300.0;
+                    bucket.sum_e_value = -60.0;
+                    let mut agg = AHashMap::default();
+                    agg.insert(key.clone(), bucket);
+                    let rows = build_taxon_counts_list(agg, db);
+                    assert_eq!(rows.len(), 1);
+                    let row = &rows[0];
+                    assert_eq!(row.count, weighted);
+                    assert_eq!(row.unique_count, unique);
+                    assert_eq!(row.nonunique_count, weighted);
+                    assert_eq!(row.dcr, weighted as f64 / unique as f64);
+                    assert_eq!(row.percent_identity, 90.0);
+                    assert_eq!(row.alignment_length, 100.0);
+                    assert_eq!(row.e_value, -20.0);
+                    assert_eq!(row.base_count, 987);
+                    assert_eq!(row.tax_id, key[0]);
+                    assert_eq!(row.tax_level, (4 - key.len()) as u8);
+                    assert_eq!(row.count_type, db);
+                }
+            }
+        }
+    }
+}
