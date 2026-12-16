@@ -5397,6 +5397,108 @@ fn parse_fasta_batch_to_annotated_streaming(
 /// treated as an invariant violation instead of silently being treated as a
 /// singleton.
 ///
+/// Exact NT keys win. Only unsuffixed paired reads may use their own mate key.
+/// Never strip an existing suffix or borrow the opposite mate's assignment.
+fn initial_nt_accession<'a>(
+    map: &'a AHashMap<String, String>,
+    read_id: &str,
+    mate: Option<u8>,
+) -> Option<&'a String> {
+    map.get(read_id).or_else(|| {
+        if read_id.ends_with("/1") || read_id.ends_with("/2") {
+            return None;
+        }
+        match mate {
+            Some(1) => map.get(&format!("{}/1", read_id)),
+            Some(2) => map.get(&format!("{}/2", read_id)),
+            _ => None,
+        }
+    })
+}
+
+/// Normalize serialized/structured FASTQ through the existing streaming parser.
+/// Pair state lives across channel chunks, never inside a Rayon byte batch.
+async fn generate_initial_annotation_stream(
+    config: Arc<RunConfig>,
+    input_stream: ReceiverStream<ParseOutput>,
+    nt_map: AHashMap<String, String>,
+    nr_map: AHashMap<String, String>,
+    paired: bool,
+) -> Result<(
+    mpsc::Receiver<ParseOutput>,
+    mpsc::Receiver<ParseOutput>,
+    Vec<JoinHandle<Result<()>>>,
+    Vec<oneshot::Receiver<Result<()>>>,
+)> {
+    let cap = (config.base_buffer_size / 4).max(10_000);
+    // ChannelReader accepts bytes only; serialize structured FASTQ without
+    // changing IDs or sequences, and retain arbitrary incoming byte chunks.
+    let (bytes_tx, bytes_rx) = mpsc::channel(cap);
+    let serialize_task = tokio::spawn(async move {
+        let mut input = input_stream;
+        while let Some(item) = input.next().await {
+            let bytes = match item {
+                ParseOutput::Bytes(bytes) => bytes,
+                ParseOutput::Fastq(record) => record.to_bytes()?,
+                ParseOutput::Fasta(_) => return Err(anyhow!("Initial annotation: expected FASTQ input")),
+            };
+            bytes_tx.send(ParseOutput::Bytes(bytes)).await
+                .map_err(|_| anyhow!("Initial annotation: parser receiver dropped"))?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+    let (parsed_rx, parse_task) = parse_byte_stream_to_fastq(
+        bytes_rx, cap, config.args.stall_threshold,
+    ).await?;
+    let (mapped_tx, mapped_rx) = mpsc::channel(cap);
+    let (unidentified_tx, unidentified_rx) = mpsc::channel(cap);
+    let (done_tx, done_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut stream = ReceiverStream::new(parsed_rx);
+        while let Some(item) = stream.next().await {
+            let ParseOutput::Fastq(r1) = item else {
+                return Err(anyhow!("Initial annotation: expected parsed FASTQ"));
+            };
+            // Validate a complete pair before routing either mate.
+            let records = if paired {
+                let item = stream.next().await
+                    .ok_or_else(|| anyhow!("Initial annotation: missing R2 for {}", r1.id()))?;
+                let ParseOutput::Fastq(r2) = item else {
+                    return Err(anyhow!("Initial annotation: expected FASTQ R2"));
+                };
+                let base1 = r1.id().strip_suffix("/1").unwrap_or(r1.id());
+                let base2 = r2.id().strip_suffix("/2").unwrap_or(r2.id());
+                anyhow::ensure!(
+                    !r1.id().ends_with("/2") && !r2.id().ends_with("/1") && base1 == base2,
+                    "Initial annotation: mismatched pair IDs: {} / {}", r1.id(), r2.id(),
+                );
+                vec![(r1, Some(1)), (r2, Some(2))]
+            } else {
+                vec![(r1, None)]
+            };
+            for (record, mate) in records {
+                let id = record.id();
+                let nt = initial_nt_accession(&nt_map, id, mate)
+                    .map(String::as_str).unwrap_or("");
+                // NR remains exact-only, as before.
+                let nr = nr_map.get(id).map(String::as_str).unwrap_or("");
+                let mapped = !nt.is_empty() || !nr.is_empty();
+                let output = ParseOutput::Fasta(SequenceRecord::Fasta {
+                    id: if mapped { format!("NR:{}:NT:{}:{}", nr, nt, id) } else { id.to_owned() },
+                    desc: None,
+                    seq: record.seq(),
+                });
+                let tx = if mapped { &mapped_tx } else { &unidentified_tx };
+                tx.send(output).await
+                    .map_err(|_| anyhow!("Initial annotation: output receiver dropped"))?;
+            }
+        }
+        let _ = done_tx.send(Ok(()));
+        Ok::<(), anyhow::Error>(())
+    });
+    Ok((mapped_rx, unidentified_rx, vec![serialize_task, parse_task, task], vec![done_rx]))
+}
+
 async fn generate_annotated_fasta(
     config: Arc<RunConfig>,
     input_stream: ReceiverStream<ParseOutput>,
@@ -5404,6 +5506,47 @@ async fn generate_annotated_fasta(
     nt_map: AHashMap<String, String>,
     nr_map: AHashMap<String, String>,
     _concurrency: usize,
+) -> Result<(
+    mpsc::Receiver<ParseOutput>, // mapped, accession-annotated
+    mpsc::Receiver<ParseOutput>, // unidentified, duplicate-expanded
+    mpsc::Receiver<ParseOutput>, // unidentified, unique representatives
+    Vec<JoinHandle<Result<()>>>,
+    Vec<oneshot::Receiver<Result<()>>>,
+)> {
+    generate_annotated_fasta_impl(
+        config, input_stream, duplicate_clusters, nt_map, nr_map, _concurrency, None,
+    ).await
+}
+
+/// Initial annotation only: retain mate identity before any parallel batching.
+async fn generate_initial_annotated_fasta(
+    config: Arc<RunConfig>,
+    input_stream: ReceiverStream<ParseOutput>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    nt_map: AHashMap<String, String>,
+    nr_map: AHashMap<String, String>,
+    _concurrency: usize,
+    paired: bool,
+) -> Result<(
+    mpsc::Receiver<ParseOutput>, // mapped, accession-annotated
+    mpsc::Receiver<ParseOutput>, // unidentified, duplicate-expanded
+    mpsc::Receiver<ParseOutput>, // unidentified, unique representatives
+    Vec<JoinHandle<Result<()>>>,
+    Vec<oneshot::Receiver<Result<()>>>,
+)> {
+    generate_annotated_fasta_impl(
+        config, input_stream, duplicate_clusters, nt_map, nr_map, _concurrency, Some(paired),
+    ).await
+}
+
+async fn generate_annotated_fasta_impl(
+    config: Arc<RunConfig>,
+    input_stream: ReceiverStream<ParseOutput>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    nt_map: AHashMap<String, String>,
+    nr_map: AHashMap<String, String>,
+    _concurrency: usize,
+    initial_paired: Option<bool>,
 ) -> Result<(
     mpsc::Receiver<ParseOutput>, // mapped, accession-annotated
     mpsc::Receiver<ParseOutput>, // unidentified, duplicate-expanded
@@ -5421,13 +5564,14 @@ async fn generate_annotated_fasta(
         generic_unidentified_rx,
         mut cleanup_tasks,
         mut cleanup_receivers,
-    ) = generate_annotated_fasta_stream(
-        config.clone(),
-        input_stream,
-        nt_map,
-        nr_map,
-    )
-        .await?;
+    ) = match initial_paired {
+        Some(paired) => generate_initial_annotation_stream(
+            config.clone(), input_stream, nt_map, nr_map, paired,
+        ).await?,
+        None => generate_annotated_fasta_stream(
+            config.clone(), input_stream, nt_map, nr_map,
+        ).await?,
+    };
 
     let channel_cap = (config.base_buffer_size / 4).max(10_000);
 
@@ -11031,13 +11175,14 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         unique_unidentified_rx,
         mut annot_tasks,
         mut annot_rxs,
-    ) = generate_annotated_fasta(
+    ) = generate_initial_annotated_fasta(
         config.clone(),
         interleaved_stream,
         duplicate_clusters.clone(),
         nt_map,
         nr_map,
         annot_concurrency,
+        paired,
     )
         .await
         .map_err(|e| {
@@ -12751,4 +12896,173 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
 
     info!("Finished short read mNGS pipeline (cleanup completed, some non-fatal warnings may have occurred).");
     Ok(())
+}
+
+#[cfg(test)]
+mod initial_mate_nt_join_tests {
+    use super::*;
+    use crate::cli::Arguments;
+    use crate::config::defs::{GpuDetection, SimdLevel, resolve_distributed_workers};
+    use crate::utils::system::{detect_ram, generate_rng};
+    use log::LevelFilter;
+    use rayon::ThreadPoolBuilder;
+    use tokio::sync::Semaphore;
+    fn create_test_run_config() -> Arc<RunConfig> {
+        let args = Arguments {
+            threads: 8,
+            ..Default::default()
+        };
+
+        let (_, available_ram) = detect_ram()
+            .unwrap_or((16u64 << 30, 8u64 << 30));
+
+        let rng = generate_rng(Some(42));
+
+        let efs_base_dir = PathBuf::from(&args.efs_base_dir);
+        let efs_runs_dir = PathBuf::from(&args.efs_runs_dir);
+
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let run_id = format!("run_streams_test_{ts}");
+
+        let distributed_workers =
+            resolve_distributed_workers(args.distributed, args.distributed_workers).unwrap();
+
+        let mut run_config = RunConfig {
+            cwd: PathBuf::from("."),
+            ram_temp_dir: std::env::temp_dir(),
+            out_dir: PathBuf::from("test"),
+            args,
+            thread_pool: Arc::new(ThreadPoolBuilder::new().num_threads(8).build().unwrap()),
+            maximal_semaphore: Arc::new(Semaphore::new(8)),
+            base_buffer_size: 0,                    // temporary placeholder
+            input_size: 100 + 1_048_576,
+            physical_cores: 4,
+            max_cores: 32,
+            available_ram,
+            rng,
+            log_level: LevelFilter::Debug,
+            base_backpressure_pause: 1000,
+            simd: SimdLevel::Scalar,
+            gpu_info: GpuDetection { count: 0, gpus: vec![] },
+            has_gpu: false,
+            alignment_backend: NRAlignmentBackend::Diamond,
+            execution_mode: ExecutionMode::Single,
+            efs_base_dir,
+            efs_runs_dir,
+            run_id,
+            distributed_workers
+        };
+
+        // Compute proper buffer size exactly like main.rs
+        let sdt = StreamDataType::IlluminaFastq; // default for tests
+
+        let base_buffer_size = crate::utils::system::compute_buffer_size(
+            &run_config,
+            "test_global_default",
+            sdt,
+            1.0,
+        );
+
+        run_config.base_buffer_size = base_buffer_size;
+
+        Arc::new(run_config)
+    }
+
+
+    #[test]
+    fn exact_precedence_and_mate_isolation() {
+        let mut map = AHashMap::new();
+        map.insert("x/1".into(), "one".into());
+        map.insert("x/2".into(), "two".into());
+        assert_eq!(initial_nt_accession(&map, "x", Some(1)).unwrap(), "one");
+        assert_eq!(initial_nt_accession(&map, "x", Some(2)).unwrap(), "two");
+        assert!(initial_nt_accession(&map, "x", None).is_none());
+        map.remove("x/1");
+        assert!(initial_nt_accession(&map, "x", Some(1)).is_none());
+        assert!(initial_nt_accession(&map, "x/1", Some(2)).is_none());
+        map.insert("x".into(), "exact".into());
+        assert_eq!(initial_nt_accession(&map, "x", Some(2)).unwrap(), "exact");
+        assert_eq!(initial_nt_accession(&map, "x/2", Some(1)).unwrap(), "two");
+    }
+
+    async fn collect(mut rx: mpsc::Receiver<ParseOutput>) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Some(item) = rx.recv().await {
+            let ParseOutput::Fasta(record) = item else { panic!("expected FASTA") };
+            out.push((record.id().to_owned(), record.seq().to_vec()));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn fragmented_stream_preserves_mates_nr_and_sequences() -> Result<()> {
+        let config = create_test_run_config();
+        let (tx, rx) = mpsc::channel(1);
+        let input = b"@x\nAC\n+\nII\n@x\nGT\n+\nII\n@y\nAA\n+\nII\n@y\nTT\n+\nII\n";
+        let producer = tokio::spawn(async move {
+            // Every FASTQ field and pair crosses channel-message boundaries.
+            for byte in input { tx.send(ParseOutput::Bytes(Bytes::from(vec![*byte]))).await.unwrap(); }
+        });
+        let mut nt = AHashMap::new();
+        nt.insert("x/1".into(), "nt1".into());
+        nt.insert("x/2".into(), "nt2".into());
+        nt.insert("y/2".into(), "ntY2".into());
+        let mut nr = AHashMap::new();
+        nr.insert("x".into(), "nrX".into());
+        nr.insert("y/1".into(), "must_not_match".into());
+        let (mapped, unid, tasks, done) = generate_initial_annotation_stream(
+            config, ReceiverStream::new(rx), nt, nr, true,
+        ).await?;
+        let (mapped, unid) = tokio::join!(collect(mapped), collect(unid));
+        for task in tasks { task.await??; }
+        for rx in done { rx.await??; }
+        producer.await?;
+        assert_eq!(mapped, vec![
+            ("NR:nrX:NT:nt1:x".into(), b"AC".to_vec()),
+            ("NR:nrX:NT:nt2:x".into(), b"GT".to_vec()),
+            ("NR::NT:ntY2:y".into(), b"TT".to_vec()),
+        ]);
+        assert_eq!(unid, vec![("y".into(), b"AA".to_vec())]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_end_does_not_infer_mate() -> Result<()> {
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(ParseOutput::Bytes(Bytes::from_static(b"@x\nAC\n+\nII\n"))).await?;
+        drop(tx);
+        let mut nt = AHashMap::new();
+        nt.insert("x/1".into(), "wrong".into());
+        let (mapped, unid, tasks, done) = generate_initial_annotation_stream(
+            create_test_run_config(), ReceiverStream::new(rx), nt, AHashMap::new(), false,
+        ).await?;
+        let (mapped, unid) = tokio::join!(collect(mapped), collect(unid));
+        for task in tasks { task.await??; }
+        for rx in done { rx.await??; }
+        assert!(mapped.is_empty());
+        assert_eq!(unid, vec![("x".into(), b"AC".to_vec())]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_orphan_and_mismatched_pairs() -> Result<()> {
+        for input in [
+            &b"@x\nAC\n+\nII\n"[..],
+            &b"@x\nAC\n+\nII\n@y\nGT\n+\nII\n"[..],
+        ] {
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(ParseOutput::Bytes(Bytes::copy_from_slice(input))).await?;
+            drop(tx);
+            let (mapped, unid, tasks, done) = generate_initial_annotation_stream(
+                create_test_run_config(), ReceiverStream::new(rx), AHashMap::new(), AHashMap::new(), true,
+            ).await?;
+            let (mapped, unid) = tokio::join!(collect(mapped), collect(unid));
+            assert!(mapped.is_empty() && unid.is_empty());
+            let mut failed = false;
+            for task in tasks { failed |= task.await?.is_err(); }
+            assert!(failed);
+            for rx in done { assert!(rx.await.is_err()); }
+        }
+        Ok(())
+    }
 }
