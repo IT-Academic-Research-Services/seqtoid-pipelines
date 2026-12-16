@@ -62,7 +62,7 @@ use crate::utils::align::{
 };
 use crate::utils::blast::{
     build_taxon_counts_list, call_hits_m8, compute_merged_taxon_counts,
-    generate_taxon_count_json_from_m8, generate_taxon_counts, merge_aggregations,
+    generate_taxon_count_json_from_m8, generate_initial_taxon_counts, merge_aggregations,
     process_record_pair, read_id_from_m8_line, shard_for_read_id, sort_m8_by_read_id,
     summarize_m8_hits, combine_taxon_counts, AggBucket, ContigSummaryEntry, M8Record, SpeciesAlignmentResults,
     TaxonCount,
@@ -10970,10 +10970,10 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
             let start = Instant::now();
 
             info!(
-                "[run] generate_taxon_counts(NT) started"
+                "[run] generate_initial_taxon_counts(NT) started"
             );
 
-            let res = generate_taxon_counts(
+            let res = generate_initial_taxon_counts(
                 config,
                 nt_pairs_taxon,
                 duplicate_clusters,
@@ -10985,7 +10985,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
                 .await;
 
             info!(
-                "[run] generate_taxon_counts(NT) finished after {:?}",
+                "[run] generate_initial_taxon_counts(NT) finished after {:?}",
                 start.elapsed()
             );
 
@@ -11197,8 +11197,8 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         let lineage_map = lineage_map.clone();
         async move {
             let start = Instant::now();
-            info!("[run] generate_taxon_counts(NR) started");
-            let res = generate_taxon_counts(
+            info!("[run] generate_initial_taxon_counts(NR) started");
+            let res = generate_initial_taxon_counts(
                 config,
                 nr_pairs_taxon,
                 duplicate_clusters,
@@ -11209,7 +11209,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
             )
                 .await;
             info!(
-        "[run] generate_taxon_counts(NR) finished after {:?}",
+        "[run] generate_initial_taxon_counts(NR) finished after {:?}",
         start.elapsed()
     );
             res
@@ -11597,7 +11597,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
     // by the legacy non-host-alignment workflow.
     //
     // nt_counts / nr_counts are already the completed outputs of
-    // generate_taxon_counts(), so no additional stream or counting pass
+    // generate_initial_taxon_counts(), so no additional stream or counting pass
     // is required.
     let nt_counts_path =
         out_dir.join("gsnap_counts_with_dcr.json");

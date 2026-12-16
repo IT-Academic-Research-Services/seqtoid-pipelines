@@ -1954,6 +1954,37 @@ pub async fn generate_taxon_count_json_from_m8(
     Ok(())
 }
 
+/// Initial short-read counts follow Python's absent read_to_base_count contract.
+/// Keep the shared aggregator (including merged callers) unchanged.
+pub async fn generate_initial_taxon_counts(
+    config: Arc<RunConfig>,
+    pairs: impl Stream<Item = ReducedRead> + Unpin + Send,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+    should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
+    count_type: String,
+    source_count_type: Option<String>,
+) -> Result<Vec<TaxonCount>, PipelineError> {
+    let mut rows = generate_taxon_counts(
+        config,
+        pairs,
+        duplicate_clusters,
+        lineage_map,
+        should_keep_filter,
+        count_type,
+        source_count_type,
+    ).await?;
+    apply_initial_base_count_contract(&mut rows);
+    Ok(rows)
+}
+
+/// Applied only at the initial-count output boundary.
+fn apply_initial_base_count_contract(rows: &mut [TaxonCount]) {
+    for row in rows {
+        row.base_count = 0;
+    }
+}
+
 /// Generates taxonomic counts from a called m8 stream.
 ///
 /// # Arguments
@@ -3610,5 +3641,69 @@ mod duplicate_weighted_count_policy {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod initial_base_count_contract {
+    use super::*;
+
+    #[test]
+    fn initial_base_count_zero_preserves_every_other_serialized_field() {
+        for db in ["NT", "NR"] {
+            let mut agg = AHashMap::new();
+            for key in [vec![11, 22, 33], vec![22, 33], vec![33]] {
+                let mut bucket = AggBucket::default();
+                bucket.unique_count = 2;
+                bucket.nonunique_count = 7;
+                bucket.base_count = 850;
+                bucket.sum_percent_identity = 180.0;
+                bucket.sum_alignment_length = 250.0;
+                bucket.sum_e_value = -60.0;
+                bucket.source_count_type.insert("NT".to_string());
+                bucket.source_count_type.insert("NR".to_string());
+                agg.insert(key, bucket);
+            }
+            let generic = build_taxon_counts_list(agg, db);
+            let mut initial = generic.clone();
+            apply_initial_base_count_contract(&mut initial);
+            assert_eq!(initial.len(), 3);
+            for (before, after) in generic.iter().zip(&initial) {
+                assert_eq!(before.base_count, 850);
+                assert_eq!(after.base_count, 0);
+                let mut expected = serde_json::to_value(before).unwrap();
+                expected["base_count"] = serde_json::json!(0);
+                assert_eq!(serde_json::to_value(after).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn generic_merged_base_count_and_nr_metric_scaling_are_unchanged() {
+        let clusters = DashMap::new();
+        clusters.insert("read".to_string(),
+            ClusterInfo { size: 4, members: vec!["read".to_string()] });
+        let mut agg = AHashMap::new();
+        process_record_pair(
+            b"read\tACC\t90\t100\t0\t0\t1\t100\t1\t100\t1e-20\t200",
+            b"read\t1\t11\tACC\t11\t22\t33",
+            &mut agg, &mut AHashMap::new(),
+            &AHashMap::from_iter([(11, [11, 22, 33])]),
+            &clusters, &|_| true, "merged_NT_NR", Some("NR"),
+        ).unwrap();
+        let rows = build_taxon_counts_list(agg, "merged_NT_NR");
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row.base_count, 400);
+            assert_eq!(row.unique_count, 1);
+            assert_eq!(row.nonunique_count, 4);
+            assert_eq!(row.count, 4);
+            assert_eq!(row.alignment_length, 300.0);
+        }
+    }
+
+    #[test]
+    fn initial_base_count_empty_output_is_valid() {
+        apply_initial_base_count_contract(&mut []);
     }
 }
