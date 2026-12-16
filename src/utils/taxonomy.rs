@@ -32,8 +32,7 @@ const SPECIES_NON_SPECIFIC: Taxid = -100;
 const GENUS_NON_SPECIFIC: Taxid = -200;
 const FAMILY_NON_SPECIFIC: Taxid = -300;
 
-const NULL_TAXID: Taxid = -1;
-const NULL_LINEAGE: Lineage = [NULL_TAXID; 3];
+
 
 #[derive(Default)]
 struct MergedHsp {
@@ -793,60 +792,31 @@ pub async fn get_top_m8_nr(
 }
 
 /// Validates and cleans a taxonomic lineage
-/// Matches the CZI lineage.validate_taxid_lineage  for 3-rank case
-/// (species, genus, family).
-///
-/// - Levels below the consensus hit_level get artificial negative taxids.
-/// - Levels at/above consensus keep real taxid if present, else get negative fallback
-/// # Arguments
-/// * `lineage`  lineage from taxdump (species, genus, family, ... root). May contain 0s or gaps.
-/// * `hit_taxid`   - The taxid at the level where consensus was reached
-/// * `hit_level`   - 1: species, 2: genus, 3: family
-///
-///
-/// # Returns
-/// Validayte lineage vector with negtive taxids by converntion for no hit at that level
+/// Exact three-rank translation of the uploaded Python lineage validator.
 pub fn validate_taxid_lineage(
-    lineage: &[i32],  // full lineage from DB for the hit_taxid
-    hit_taxid: Taxid, // the taxid at which consensus was reached
-    hit_level: u8,    // 1=species, 2=genus, 3=family, 0=no consensus
+    lineage: &[i32],
+    hit_taxid: Taxid,
+    hit_level: i32,
 ) -> Vec<i32> {
-    let mut cleaned = lineage.to_vec(); // always length 3 in our usage
-
-    if hit_level == 0 {
-        // No consensus at any level → invalidate everything
-        cleaned[0] = SPECIES_NON_SPECIFIC; // -100
-        cleaned[1] = GENUS_NON_SPECIFIC; // -200
-        cleaned[2] = FAMILY_NON_SPECIFIC; // -300
-        return cleaned;
-    }
-
-    // Invalidate levels below the consensus level
-    // hit_level=1 → invalidate nothing (species is the consensus)
-    // hit_level=2 → invalidate species (index 0)
-    // hit_level=3 → invalidate species + genus (indices 0,1)
-    for level in 0..(hit_level as usize).saturating_sub(1) {
-        cleaned[level] = match level {
-            0 => SPECIES_NON_SPECIFIC,
-            1 => GENUS_NON_SPECIFIC,
-            2 => FAMILY_NON_SPECIFIC,
-            _ => -100 * (level as i32 + 1),
-        };
-    }
-
-    // For the consensus level and above, keep real values or fill gaps with negatives
-    // (in practice for 3-rank we rarely have gaps above consensus)
-    let start = (hit_level as usize).saturating_sub(1);
-    let mut parent = hit_taxid;
-
-    for level in start..cleaned.len() {
-        if cleaned[level] <= 0 {
-            // missing or invalid → artificial negative based on parent
-            cleaned[level] = -100 * (level as i32 + 1) - parent;
+    assert_eq!(lineage.len(), 3);
+    const INVALID_CALL_BASE_ID: i32 = -100_000_000;
+    let mut cleaned: Vec<i32> = lineage.iter().enumerate().map(|(index, &taxid)| {
+        let rank = index as i32 + 1;
+        if rank >= hit_level {
+            taxid
+        } else {
+            rank * INVALID_CALL_BASE_ID - hit_taxid
         }
-        parent = cleaned[level];
+    }).collect();
+    let mut parent = -1;
+    for index in (0..3).rev() {
+        let me = cleaned[index];
+        if me >= 0 {
+            parent = me;
+        } else if parent >= 0 && me > INVALID_CALL_BASE_ID {
+            cleaned[index] = (index as i32 + 1) * INVALID_CALL_BASE_ID - parent;
+        }
     }
-
     cleaned
 }
 
@@ -872,24 +842,11 @@ pub fn get_valid_lineage(
         .copied()
         .unwrap_or((-1, -1));
 
-    if hit_taxid <= 0 {
-        return NULL_LINEAGE;
-    }
-
-    // Prefer real lineage when level indicates species (1). Non-specific levels
-    // use artificial taxids (same idea as validate_taxid_lineage / NULL handling).
-    if hit_level == 1 {
-        lineage_map
-            .get(&hit_taxid)
-            .copied()
-            .unwrap_or(NULL_LINEAGE)
-    } else {
-        [
-            SPECIES_NON_SPECIFIC,
-            GENUS_NON_SPECIFIC,
-            FAMILY_NON_SPECIFIC,
-        ]
-    }
+    let raw = lineage_map.get(&hit_taxid).copied().unwrap_or([
+        SPECIES_NON_SPECIFIC, GENUS_NON_SPECIFIC, FAMILY_NON_SPECIFIC,
+    ]);
+    let validated = validate_taxid_lineage(&raw, hit_taxid, hit_level);
+    [validated[0], validated[1], validated[2]]
 }
 
 /// Generates sorted FASTA and JSON locator files for taxon-specific sequences.
@@ -1183,7 +1140,7 @@ mod tests {
     fn test_validate_taxid_lineage_no_consensus() {
         let lineage = [10, 20, 30];
         let cleaned = validate_taxid_lineage(&lineage, 999, 0);
-        assert_eq!(cleaned, [-100, -200, -300]);
+        assert_eq!(cleaned, [10, 20, 30]);
     }
 
     #[test]
@@ -1197,14 +1154,14 @@ mod tests {
     fn test_validate_taxid_lineage_genus_consensus_invalidates_species() {
         let lineage = [0, 20, 30];
         let cleaned = validate_taxid_lineage(&lineage, 20, 2);
-        assert_eq!(cleaned, [-100, 20, 30]);
+        assert_eq!(cleaned, [-100000020, 20, 30]);
     }
 
     #[test]
     fn test_validate_taxid_lineage_family_consensus_invalidates_species_and_genus() {
         let lineage = [0, 0, 30];
         let cleaned = validate_taxid_lineage(&lineage, 30, 3);
-        assert_eq!(cleaned, [-100, -200, 30]);
+        assert_eq!(cleaned, [-100000030, -200000030, 30]);
     }
 
     #[test]
@@ -1243,7 +1200,7 @@ mod tests {
 
         let lineage_map = Arc::new(lineage_map);
         let got = get_valid_lineage(&hits, lineage_map.as_ref(), "read1");
-        assert_eq!(got, [-100, -200, -300]); // SPECIES/GENUS/FAMILY_NON_SPECIFIC
+        assert_eq!(got, [-100000042, 22, 33]); // SPECIES/GENUS/FAMILY_NON_SPECIFIC
     }
 
     #[test]
@@ -1252,7 +1209,7 @@ mod tests {
         let lineage_map = Arc::new(AHashMap::new());
 
         let got = get_valid_lineage(&hits, lineage_map.as_ref(), "missing");
-        assert_eq!(got, [-1, -1, -1]);
+        assert_eq!(got, [-100, -200, -300]);
     }
 
     #[tokio::test]
@@ -1354,5 +1311,41 @@ mod tests {
         assert_eq!(locs[1].taxid, 20);
         assert_eq!(locs[1].hit_type, "NT");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod python_lineage_parity {
+    use super::*;
+    #[test]
+    fn lineage_matches_uploaded_python_oracle() {
+        for (index, line) in include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/lineage_python_oracle.tsv")).lines().enumerate() {
+            let v: Vec<i32> = line.split('\t').map(|s| s.parse().unwrap()).collect();
+            let expected = &v[5..8];
+            assert_eq!(validate_taxid_lineage(&v[..3], v[3], v[4]), expected,
+                "Python oracle case {}", index);
+            let hits = AHashMap::from_iter([("read".to_string(), (v[3], v[4]))]);
+            let map = AHashMap::from_iter([(v[3], [v[0], v[1], v[2]])]);
+            assert_eq!(get_valid_lineage(&hits, &map, "read").as_slice(), expected,
+                "FASTA lookup oracle case {}", index);
+        }
+    }
+
+    #[test]
+    fn missing_database_entry_uses_python_null_lineage() {
+        let map = AHashMap::new();
+        for (level, expected) in [
+            (-1, [-100, -200, -300]),
+            (0, [-100, -200, -300]),
+            (1, [-100, -200, -300]),
+            (2, [-100000042, -200, -300]),
+            (3, [-100000042, -200000042, -300]),
+        ] {
+            let hits = AHashMap::from_iter([("read".to_string(), (42, level))]);
+            assert_eq!(get_valid_lineage(&hits, &map, "read"), expected);
+        }
+        assert_eq!(get_valid_lineage(&AHashMap::new(), &map, "absent"),
+            [-100, -200, -300]);
     }
 }

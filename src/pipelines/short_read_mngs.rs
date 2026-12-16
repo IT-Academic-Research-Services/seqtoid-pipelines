@@ -10884,6 +10884,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         let should_keep_filter = should_keep_filter.clone();
         let duplicate_clusters = duplicate_clusters.clone();
         let nt_pairs_taxon = nt_pairs_taxon;
+        let lineage_map = lineage_map.clone();
 
         async move {
             let start = Instant::now();
@@ -10896,6 +10897,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
                 config,
                 nt_pairs_taxon,
                 duplicate_clusters,
+                lineage_map,
                 should_keep_filter,
                 "NT".to_string(),
                 None,
@@ -11112,6 +11114,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         let should_keep_filter = should_keep_filter.clone();
         let duplicate_clusters = duplicate_clusters.clone();
         let nr_pairs_taxon = nr_pairs_taxon;
+        let lineage_map = lineage_map.clone();
         async move {
             let start = Instant::now();
             info!("[run] generate_taxon_counts(NR) started");
@@ -11119,6 +11122,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
                 config,
                 nr_pairs_taxon,
                 duplicate_clusters,
+                lineage_map,
                 should_keep_filter,
                 "NR".to_string(),
                 None,

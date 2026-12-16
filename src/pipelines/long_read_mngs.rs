@@ -3880,11 +3880,7 @@ where
             validate_taxid_lineage(
                 &raw_lineage,
                 hit_taxid,
-                if hit_level > 0 {
-                    hit_level as u8
-                } else {
-                    0
-                },
+                hit_level,
             );
 
         if !should_keep_filter(&cleaned) {
