@@ -5846,6 +5846,18 @@ async fn write_dummy_assembly_files(assembly_dir: &PathBuf) -> Result<(), anyhow
     Ok(())
 }
 
+// Valid header-only BGZF BAM with zero references, followed by the BGZF EOF block.
+const EMPTY_ASSEMBLY_BAM: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00,
+    0x42, 0x43, 0x02, 0x00, 0x3d, 0x00, 0x73, 0x72, 0xf4, 0x65, 0x14, 0x67,
+    0x60, 0x60, 0x70, 0xf0, 0x70, 0xe1, 0x0c, 0xf3, 0xb3, 0x32, 0xd4, 0x33,
+    0xe3, 0x0c, 0xf6, 0xb7, 0x2a, 0xcd, 0x2b, 0xce, 0x2f, 0x2a, 0x49, 0x4d,
+    0xe1, 0x02, 0xca, 0x30, 0x00, 0x00, 0xa4, 0x87, 0x03, 0x49, 0x23, 0x00,
+    0x00, 0x00, 0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+    0x06, 0x00, 0x42, 0x43, 0x02, 0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Runs SPAdes assembly and generates read-to-contig mapping.
 ///
 /// This intentionally matches the failure semantics of the original Python
@@ -5923,7 +5935,6 @@ async fn process_assembly(
     let contigs_path = temp_dir.path().join("contigs.fasta");
     let contigs_all_path = temp_dir.path().join("contigs_all.fasta");
     let scaffolds_path = temp_dir.path().join("scaffolds.fasta");
-    let bam_path = temp_dir.path().join("read-contig.bam");
     let stats_json_path = temp_dir.path().join("contig_stats.json");
 
     // ---------------------------------------------------------------------
@@ -5960,7 +5971,6 @@ async fn process_assembly(
             );
 
             let failed_marker = b";ASSEMBLY FAILED\n";
-            let no_info = b"@NO INFO\n";
             let empty_json = b"{}";
 
             tokio::fs::write(&final_contigs_path, failed_marker)
@@ -5990,7 +6000,7 @@ async fn process_assembly(
                     ))
                 })?;
 
-            tokio::fs::write(&final_bam_path, no_info)
+            tokio::fs::write(&final_bam_path, EMPTY_ASSEMBLY_BAM)
                 .await
                 .map_err(|e| {
                     PipelineError::Other(anyhow!(
@@ -6506,7 +6516,7 @@ async fn process_assembly(
     };
 
     // =====================================================================
-    // Fan out Bowtie2 BAM stream into three independent branches:
+    // Fan out Bowtie2 SAM stream into three independent branches:
     //
     // 1. durable BAM output: ordering is irrelevant
     // 2. name-sorted BAM: used for read-to-contig statistics
@@ -6516,11 +6526,11 @@ async fn process_assembly(
     // concurrently. Neither sort waits for the other.
     // =====================================================================
 
-    let (assembly_bam_streams, assembly_bam_fanout_done) =
+    let (assembly_sam_streams, assembly_sam_fanout_done) =
         match fanout_to_channels(
             ReceiverStream::new(bt2_out_stream),
             3,
-            "process_assembly_bam",
+            "process_assembly_sam",
             &config,
             StreamDataType::JustBytes,
         )
@@ -6529,15 +6539,15 @@ async fn process_assembly(
             Ok(v) => v,
             Err(e) => {
                 return_assembly_failure!(format!(
-                    "failed splitting assembly BAM stream: {}",
+                    "failed splitting assembly SAM stream: {}",
                     e
                 ));
             }
         };
 
-    cleanup_receivers.push(assembly_bam_fanout_done);
+    cleanup_receivers.push(assembly_sam_fanout_done);
 
-    let mut assembly_bam_streams = assembly_bam_streams.into_iter();
+    let mut assembly_sam_streams = assembly_sam_streams.into_iter();
 
     // ---------------------------------------------------------------------
     // Branch 1: durable BAM output.
@@ -6546,35 +6556,29 @@ async fn process_assembly(
     // downstream computation depends on its record ordering.
     // ---------------------------------------------------------------------
 
-    let bam_for_file = match assembly_bam_streams.next() {
-        Some(rx) => ReceiverStream::new(rx),
+    let sam_for_file = match assembly_sam_streams.next() {
+        Some(rx) => rx,
         None => {
-            return_assembly_failure!(
-                "assembly BAM file branch was not created".to_string()
-            );
+            return_assembly_failure!("assembly alignment file branch was not created".to_string());
         }
     };
 
-    let write_bam_task = match write_byte_stream_to_file(
-        &final_bam_path,
-        bam_for_file,
-        config.clone(),
-        StreamDataType::JustBytes,
-        "process_assembly",
-        false,
-    )
-        .await
-    {
-        Ok(task) => task,
-        Err(e) => {
-            return_assembly_failure!(format!(
-                "failed starting assembly BAM writer: {}",
-                e
-            ));
-        }
-    };
-
-    cleanup_tasks.push(write_bam_task);
+    // Bowtie2 emits SAM. Convert only this terminal artifact branch; the
+    // independent statistics and coverage sorts remain unchanged. samtools
+    // writes directly to disk, so no stdout reader or intermediate SAM is needed.
+    let durable_config = SamtoolsConfig::new(SamtoolsSubcommand::View)
+        .flag("-b")
+        .option("-o", final_bam_path.to_string_lossy().to_string())
+        .positional("-");
+    let durable_args = generate_cli(SAMTOOLS_TAG, &config, Some(&durable_config))?;
+    let (_durable_child, durable_input_task, durable_stderr_task) = stream_to_cmd(
+        config.clone(), sam_for_file, SAMTOOLS_TAG, durable_args,
+        StreamDataType::JustBytes, config.args.verbose, None,
+    ).await.map_err(PipelineError::Other)?;
+    // stream_to_cmd closes stdin and checks the child's exit status. Keep
+    // both handles in normal cleanup so encoding failures cannot be ignored.
+    cleanup_tasks.push(durable_input_task);
+    cleanup_tasks.push(durable_stderr_task);
 
     // ---------------------------------------------------------------------
     // Branch 2: query-name sort for read-to-contig statistics.
@@ -6583,7 +6587,7 @@ async fn process_assembly(
     // and the legacy Python generate_info_from_sam() input ordering.
     // ---------------------------------------------------------------------
 
-    let bam_for_name_sort = match assembly_bam_streams.next() {
+    let bam_for_name_sort = match assembly_sam_streams.next() {
         Some(rx) => rx,
         None => {
             return_assembly_failure!(
@@ -6681,7 +6685,7 @@ async fn process_assembly(
     // parallel.
     // ---------------------------------------------------------------------
 
-    let bam_for_coordinate_sort = match assembly_bam_streams.next() {
+    let bam_for_coordinate_sort = match assembly_sam_streams.next() {
         Some(rx) => rx,
         None => {
             return_assembly_failure!(
@@ -6847,7 +6851,7 @@ async fn process_assembly(
             contigs_fasta: contigs_path,
             contigs_all_fasta: contigs_all_path,
             scaffolds_fasta: scaffolds_path,
-            bam_path,
+            bam_path: final_bam_path,
             contig_stats_json: stats_json_path,
             contig_stats: Arc::new(contig_stats),
             read2contig: Arc::new(read2contig),
@@ -13495,5 +13499,19 @@ mod short_read_assembly_mate_tests {
         assert!(a.observe("x",65,Some("A"),&c).is_err());
         assert!(short_read_cluster_weight(&c,"missing/1").is_err());
         assert_eq!(short_read_cluster_weight(&c,"x/2")?,7); Ok(())
+    }
+}
+
+#[cfg(test)]
+mod durable_assembly_bam_tests {
+    use super::*;
+    #[tokio::test]
+    async fn failure_artifact_is_valid_empty_bam() -> Result<()> {
+        let mut reader = BamAsyncReader::new(EMPTY_ASSEMBLY_BAM);
+        let header = reader.read_header().await?;
+        assert!(header.reference_sequences().is_empty());
+        let mut record = Record::default();
+        assert_eq!(reader.read_record(&mut record).await?, 0);
+        Ok(())
     }
 }
