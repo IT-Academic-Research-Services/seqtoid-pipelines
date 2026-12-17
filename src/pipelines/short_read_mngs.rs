@@ -13344,6 +13344,103 @@ mod initial_mate_nt_join_tests {
         assert!(result.is_err());Ok(())
     }
 
+    // Real production consumers, not a second implementation of their rules.
+    async fn integration_bytes(rows: Vec<String>) -> ReceiverStream<ParseOutput> {
+        let (tx,rx)=mpsc::channel(rows.len().max(1));
+        for row in rows {tx.send(ParseOutput::Bytes(Bytes::from(row))).await.unwrap();}
+        drop(tx);ReceiverStream::new(rx)
+    }
+
+    #[tokio::test]
+    async fn integration_nr_merge_call_hits_and_refined_weights() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let row=|q:&str,a:&str,score:u64|format!("{}\t{}\t99\t30\t0\t0\t1\t30\t1\t30\t1e-9\t{}\n",q,a,score);
+        let r1=dir.path().join("r1.m8");let r2=dir.path().join("r2.m8");
+        // Opposite winners. If mate provenance collapses, only one query survives.
+        tokio::fs::write(&r1,format!("{}{}",row("x","A",100),row("x","B",40))).await?;
+        tokio::fs::write(&r2,format!("{}{}",row("x","A",30),row("x","B",90))).await?;
+        let merged=dir.path().join("merged.m8");let mut file=TokioFile::create(&merged).await?;
+        crate::utils::align::append_nr_m8_with_source_mate(&r1,&mut file,Some(1)).await?;
+        crate::utils::align::append_nr_m8_with_source_mate(&r2,&mut file,Some(2)).await?;drop(file);
+        let mut rows:Vec<String>=tokio::fs::read_to_string(&merged).await?.lines().map(|x|format!("{}\n",x)).collect();
+        rows.sort(); // caller requires query-grouped input; no external aligner needed.
+        let mut builder=fst::MapBuilder::memory();builder.insert("A",11)?;builder.insert("B",22)?;
+        let acc=Arc::new(fst::Map::new(builder.into_inner()?)?);
+        let lineage=Arc::new(AHashMap::from_iter([(11,[11,111,1111]),(22,[22,222,2222])]));
+        let keep=Arc::new(|_:&[i32]|true);
+        let mut config=(*create_test_run_config()).clone();config.base_buffer_size=16;
+        config.out_dir=dir.path().to_path_buf();let config=Arc::new(config);
+        let (mut pairs,tasks,done)=call_hits_m8(config,integration_bytes(rows).await,
+            dir.path().join("sample"),lineage.clone(),acc,keep.clone(),0,2,"nr_integration".into()).await?;
+        let mut selected=AHashMap::new();let mut m8=Vec::new();let mut hits=Vec::new();
+        while let Some(pair)=pairs.next().await {
+            let text=std::str::from_utf8(&pair.dedup)?;
+            let fields:Vec<_>=text.trim_end().split('\t').collect();
+            selected.insert(fields[0].to_owned(),fields[1].to_owned());
+            m8.push(String::from_utf8(pair.dedup)?);hits.push(String::from_utf8(pair.summary)?);
+        }
+        for task in tasks {task.await??;}for rx in done {rx.await??;}
+        assert_eq!(selected.len(),2);assert_eq!(selected["x/1"],"A");assert_eq!(selected["x/2"],"B");
+        let clusters=Arc::new(DashMap::new());clusters.insert("x".into(),ClusterInfo{size:7,members:vec!["x".into()]});
+        let (tx,mut rx)=mpsc::unbounded_channel();
+        crate::utils::blast::generate_short_read_refined_taxon_counts(
+            integration_bytes(m8).await,integration_bytes(hits).await,"NR",lineage,keep,clusters,tx,1,16).await?;
+        let mut species=AHashMap::new();while let Some(item)=rx.recv().await {
+            let ParseOutput::Bytes(bytes)=item else {panic!("expected JSON bytes")};
+            let value:serde_json::Value=serde_json::from_slice(&bytes)?;
+            if value["tax_level"]==1 {species.insert(value["tax_id"].as_i64().unwrap(),value);}
+        }
+        assert_eq!(species.len(),2);
+        for taxid in [11,22] {assert_eq!(species[&taxid]["unique_count"],1);assert_eq!(species[&taxid]["nonunique_count"],7);}
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires samtools on PATH; run explicitly"]
+    async fn integration_encoded_bam_reader_counts_both_mates() -> Result<()> {
+        let dir=tempfile::tempdir()?;let sam=dir.path().join("reads.sam");let bam=dir.path().join("reads.bam");
+        let text="@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:A\tLN:100\n@SQ\tSN:B\tLN:100\nx\t65\tA\t1\t60\t4M\tB\t1\t0\tACGT\tIIII\nx\t129\tB\t1\t60\t4M\tA\t1\t0\tTGCA\tIIII\ny\t73\tA\t10\t60\t4M\t=\t10\t0\tACGT\tIIII\ny\t133\tA\t10\t0\t*\t=\t10\t0\tTGCA\tIIII\n";
+        tokio::fs::write(&sam,text).await?;
+        let result=Command::new("samtools").args(["view","-b","-o"]).arg(&bam).arg(&sam).output().await?;
+        anyhow::ensure!(result.status.success(),"samtools failed: {}",String::from_utf8_lossy(&result.stderr));
+        let bytes=tokio::fs::read(&bam).await?;let (tx,rx)=mpsc::channel(1);
+        let producer=tokio::spawn(async move {for chunk in bytes.chunks(13) {tx.send(ParseOutput::Bytes(Bytes::copy_from_slice(chunk))).await.map_err(|_|anyhow!("BAM receiver closed"))?;}Ok::<(),anyhow::Error>(())});
+        let clusters=Arc::new(DashMap::new());
+        for (id,size) in [("x",7),("y",3)] {clusters.insert(id.into(),ClusterInfo{size,members:vec![id.into()]});}
+        let (map,weighted,unique)=generate_short_read_info_from_bam_stream(rx,&clusters,1).await?;producer.await??;
+        assert_eq!(map.len(),3);assert_eq!(map["x/1"],"A");assert_eq!(map["x/2"],"B");assert_eq!(map["y/1"],"A");assert!(!map.contains_key("y/2"));
+        assert_eq!(weighted["A"],10);assert_eq!(weighted["B"],7);assert_eq!(unique["A"],2);assert_eq!(unique["B"],1);Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AUDIT_BAM, AUDIT_CLUSTERS and AUDIT_OUTPUT; saved-data replay"]
+    async fn integration_saved_bam_production_replay() -> Result<()> {
+        let bam=PathBuf::from(std::env::var("AUDIT_BAM")?);
+        let cluster_path=PathBuf::from(std::env::var("AUDIT_CLUSTERS")?);
+        let output=PathBuf::from(std::env::var("AUDIT_OUTPUT")?);
+        anyhow::ensure!(!output.exists(),"Audit output already exists: {}",output.display());
+        let clusters=Arc::new(DashMap::new());
+        let mut lines=TokioBufReader::new(TokioFile::open(cluster_path).await?).lines();
+        while let Some(line)=lines.next_line().await? {
+            let (weight,id)=line.split_once(char::is_whitespace).ok_or_else(||anyhow!("Malformed cluster row"))?;
+            let id=id.trim();anyhow::ensure!(!id.is_empty(),"Empty cluster ID");
+            anyhow::ensure!(clusters.insert(id.into(),ClusterInfo{size:weight.parse()?,members:Vec::new()}).is_none(),"Duplicate cluster ID {}",id);
+        }
+        let (tx,rx)=mpsc::channel(8);
+        let producer=tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut file=TokioFile::open(bam).await?;let mut buffer=vec![0u8;1024*1024];
+            loop {let n=file.read(&mut buffer).await?;if n==0 {break;}
+                tx.send(ParseOutput::Bytes(Bytes::copy_from_slice(&buffer[..n]))).await.map_err(|_|anyhow!("Saved BAM receiver closed"))?;}
+            Ok::<(),anyhow::Error>(())
+        });
+        let (map,weighted,unique)=generate_short_read_info_from_bam_stream(rx,&clusters,4).await?;
+        producer.await??;
+        let mut writer=std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(output)?);
+        serde_json::to_writer(&mut writer,&serde_json::json!({"read2contig":map,"weighted":weighted,"unique":unique}))?;
+        writer.flush()?;Ok(())
+    }
+
 }
 
 
