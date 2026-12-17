@@ -5424,6 +5424,26 @@ fn initial_nt_accession<'a>(
     })
 }
 
+/// NR paired queries are mate-specific after the DIAMOND provenance boundary.
+/// Do not fall back to a fragment key: that would reuse ambiguous legacy evidence.
+/// This is an internal lookup key, not a rewrite of the serialized FASTA header.
+fn initial_nr_read_key(read_id: &str, mate: Option<u8>) -> Result<String> {
+    let Some(mate) = mate else { return Ok(read_id.to_owned()); };
+    anyhow::ensure!(mate == 1 || mate == 2, "Invalid initial NR mate: {}", mate);
+    let suffix = format!("/{}", mate);
+    if read_id.ends_with("/1") || read_id.ends_with("/2") {
+        anyhow::ensure!(read_id.ends_with(&suffix),
+            "Initial NR read {} contradicts mate {}", read_id, mate);
+        let base = &read_id[..read_id.len()-2];
+        anyhow::ensure!(!base.is_empty() && !base.ends_with("/1") && !base.ends_with("/2"),
+            "Ambiguous initial NR read identity: {}", read_id);
+        Ok(read_id.to_owned())
+    } else {
+        anyhow::ensure!(!read_id.is_empty(), "Empty initial NR read identity");
+        Ok(format!("{}{}", read_id, suffix))
+    }
+}
+
 /// Normalize serialized/structured FASTQ through the existing streaming parser.
 /// Pair state lives across channel chunks, never inside a Rayon byte batch.
 /// Explicit projection at the artifact boundary; no internal key is serialized.
@@ -5524,8 +5544,8 @@ async fn generate_initial_annotation_stream_with_identity(
                 let id = record.id();
                 let nt = initial_nt_accession(&nt_map, id, mate)
                     .map(String::as_str).unwrap_or("");
-                // NR remains exact-only, as before.
-                let nr = nr_map.get(id).map(String::as_str).unwrap_or("");
+                let nr_read_id = initial_nr_read_key(id, mate)?;
+                let nr = nr_map.get(&nr_read_id).map(String::as_str).unwrap_or("");
                 let mapped = !nt.is_empty() || !nr.is_empty();
                 let record_out = SequenceRecord::Fasta {
                     id: if mapped { format!("NR:{}:NT:{}:{}", nr, nt, id) } else { id.to_owned() },
@@ -5542,7 +5562,7 @@ async fn generate_initial_annotation_stream_with_identity(
                         id.to_owned()
                     } else { format!("{}/{}", id, mate.unwrap()) };
                     mapped_tx.send(InitialAnnotatedRecord {
-                        record: record_out, nt_read_id, nr_read_id: id.to_owned(),
+                        record: record_out, nt_read_id, nr_read_id,
                     }).await.map_err(|_| anyhow!("Initial annotation: mapped receiver dropped"))?;
                 } else {
                     unidentified_tx.send(ParseOutput::Fasta(record_out)).await
@@ -13104,8 +13124,9 @@ mod initial_mate_nt_join_tests {
         nt.insert("x/2".into(), "nt2".into());
         nt.insert("y/2".into(), "ntY2".into());
         let mut nr = AHashMap::new();
-        nr.insert("x".into(), "nrX".into());
-        nr.insert("y/1".into(), "must_not_match".into());
+        nr.insert("x/1".into(), "nrX1".into());
+        nr.insert("x/2".into(), "nrX2".into());
+        nr.insert("y/2".into(), "nrY2".into());
         let (mapped, unid, tasks, done) = generate_initial_annotation_stream(
             config, ReceiverStream::new(rx), nt, nr, true,
         ).await?;
@@ -13114,9 +13135,9 @@ mod initial_mate_nt_join_tests {
         for rx in done { rx.await??; }
         producer.await?;
         assert_eq!(mapped, vec![
-            ("NR:nrX:NT:nt1:x".into(), b"AC".to_vec()),
-            ("NR:nrX:NT:nt2:x".into(), b"GT".to_vec()),
-            ("NR::NT:ntY2:y".into(), b"TT".to_vec()),
+            ("NR:nrX1:NT:nt1:x".into(), b"AC".to_vec()),
+            ("NR:nrX2:NT:nt2:x".into(), b"GT".to_vec()),
+            ("NR:nrY2:NT:ntY2:y".into(), b"TT".to_vec()),
         ]);
         assert_eq!(unid, vec![("y".into(), b"AA".to_vec())]);
         Ok(())
@@ -13165,16 +13186,16 @@ mod initial_mate_nt_join_tests {
     async fn initial_identity_keys_are_explicit_and_headers_unchanged() -> Result<()> {
         for (paired, input, expected) in [
             (true, "@x\nAC\n+\nII\n@x\nAC\n+\nII\n", vec![
-                ("NR:nr:NT:one:x", "x/1", "x"),
-                ("NR:nr:NT:two:x", "x/2", "x"),
+                ("NR:nr1:NT:one:x", "x/1", "x/1"),
+                ("NR:nr2:NT:two:x", "x/2", "x/2"),
             ]),
             (true, "@e\nAC\n+\nII\n@e\nAC\n+\nII\n", vec![
-                ("NR:nr:NT:exact:e", "e", "e"),
-                ("NR:nr:NT:exact:e", "e", "e"),
+                ("NR::NT:exact:e", "e", "e/1"),
+                ("NR::NT:exact:e", "e", "e/2"),
             ]),
             (true, "@x/1\nAC\n+\nII\n@x/2\nAC\n+\nII\n", vec![
-                ("NR::NT:one:x/1", "x/1", "x/1"),
-                ("NR::NT:two:x/2", "x/2", "x/2"),
+                ("NR:nr1:NT:one:x/1", "x/1", "x/1"),
+                ("NR:nr2:NT:two:x/2", "x/2", "x/2"),
             ]),
             (false, "@x\nAC\n+\nII\n", vec![("NR:nr:NT::x", "x", "x")]),
         ] {
@@ -13186,7 +13207,7 @@ mod initial_mate_nt_join_tests {
                 ("e".to_owned(),"exact".to_owned()), ("e/1".to_owned(),"wrong".to_owned()),
                 ("e/2".to_owned(),"wrong".to_owned()),
             ]);
-            let nr=AHashMap::from_iter([("x".to_owned(),"nr".to_owned()),("e".to_owned(),"nr".to_owned())]);
+            let nr=AHashMap::from_iter([("x".to_owned(),"nr".to_owned()),("e".to_owned(),"nr".to_owned()), ("x/1".to_owned(),"nr1".to_owned()), ("x/2".to_owned(),"nr2".to_owned())]);
             let (mut mapped,unid,tasks,done)=generate_initial_annotation_stream_with_identity(
                 create_test_run_config(),ReceiverStream::new(rx),nt,nr,paired).await?;
             let unid_task=tokio::spawn(collect(unid));
@@ -13199,6 +13220,40 @@ mod initial_mate_nt_join_tests {
             assert!(unid_task.await?.is_empty());
             for task in tasks {task.await??;} for rx in done {rx.await??;}
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nr_own_mate_key_is_strict_and_single_end_is_exact() -> Result<()> {
+        assert_eq!(initial_nr_read_key("x", Some(1))?, "x/1");
+        assert_eq!(initial_nr_read_key("x", Some(2))?, "x/2");
+        assert_eq!(initial_nr_read_key("x/1", Some(1))?, "x/1");
+        assert_eq!(initial_nr_read_key("x", None)?, "x");
+        assert_eq!(initial_nr_read_key("x/2", None)?, "x/2");
+        assert!(initial_nr_read_key("x/2", Some(1)).is_err());
+        assert!(initial_nr_read_key("x/1/1", Some(1)).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nr_only_one_mate_maps_without_borrowing_fragment_or_other_mate() -> Result<()> {
+        let (tx,rx)=mpsc::channel(1);
+        tx.send(ParseOutput::Bytes(Bytes::from_static(b"@x\nAC\n+\nII\n@x\nGT\n+\nII\n"))).await?;
+        drop(tx);
+        let nr=AHashMap::from_iter([
+            ("x/2".to_owned(),"R2_ACC".to_owned()),
+            ("x".to_owned(),"AMBIGUOUS_FRAGMENT".to_owned()),
+        ]);
+        let (mut mapped,unid,tasks,done)=generate_initial_annotation_stream_with_identity(
+            create_test_run_config(),ReceiverStream::new(rx),AHashMap::new(),nr,true).await?;
+        let unid_task=tokio::spawn(collect(unid));
+        let item=mapped.recv().await.expect("R2 must map");
+        assert_eq!(item.record.id(),"NR:R2_ACC:NT::x");
+        assert_eq!(item.record.seq().as_ref(),b"GT");
+        assert_eq!(item.nr_read_id,"x/2");
+        assert!(mapped.recv().await.is_none());
+        assert_eq!(unid_task.await?,vec![("x".to_owned(),b"AC".to_vec())]);
+        for task in tasks {task.await??;} for rx in done {rx.await??;}
         Ok(())
     }
 
