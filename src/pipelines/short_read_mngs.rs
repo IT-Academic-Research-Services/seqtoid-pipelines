@@ -61,6 +61,7 @@ use crate::utils::align::{
     run_diamond_single_file,
 };
 use crate::utils::blast::{
+    short_read_cluster_weight,
     build_taxon_counts_list, call_hits_m8, compute_merged_taxon_counts,
     generate_taxon_count_json_from_m8, generate_initial_taxon_counts, merge_aggregations,
     process_record_pair, read_id_from_m8_line, shard_for_read_id, sort_m8_by_read_id,
@@ -6859,20 +6860,6 @@ async fn process_assembly(
     ))
 }
 
-
-/// Resolve duplicate metadata without collapsing mate-specific assignment keys.
-pub(crate) fn short_read_cluster_weight(
-    clusters: &DashMap<String, ClusterInfo>, read_id: &str,
-) -> Result<u64> {
-    if let Some(entry) = clusters.get(read_id) { return Ok(entry.value().size); }
-    let base = read_id.strip_suffix("/1").or_else(|| read_id.strip_suffix("/2"));
-    if let Some(base) = base {
-        anyhow::ensure!(!base.ends_with("/1") && !base.ends_with("/2"),
-            "Nested mate identity in duplicate lookup: {}", read_id);
-        if let Some(entry) = clusters.get(base) { return Ok(entry.value().size); }
-    }
-    Err(anyhow!("Missing duplicate-cluster metadata for read {}", read_id))
-}
 
 /// Only primary records define read assignments. Mate-unmapped and proper-pair
 /// bits do not decide whether THIS read is mapped; SAM bit 0x4 does.

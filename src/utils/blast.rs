@@ -49,6 +49,20 @@ use crate::utils::streams::{fanout_to_channels, parse_lines, spawn_cmd, ParseOut
 use crate::utils::system::compute_phase_concurrency;
 use crate::utils::taxonomy::validate_taxid_lineage;
 
+/// Resolve duplicate metadata without collapsing mate-specific assignment keys.
+pub(crate) fn short_read_cluster_weight(
+    clusters: &DashMap<String, ClusterInfo>, read_id: &str,
+) -> Result<u64> {
+    if let Some(entry) = clusters.get(read_id) { return Ok(entry.value().size); }
+    let base = read_id.strip_suffix("/1").or_else(|| read_id.strip_suffix("/2"));
+    if let Some(base) = base {
+        anyhow::ensure!(!base.ends_with("/1") && !base.ends_with("/2"),
+            "Nested mate identity in duplicate lookup: {}", read_id);
+        if let Some(entry) = clusters.get(base) { return Ok(entry.value().size); }
+    }
+    Err(anyhow!("Missing duplicate-cluster metadata for read {}", read_id))
+}
+
 /// Represents an entry in the contig summary, grouping metadata and hit stats.
 /// Python / WDL contig summary shape (one object per taxid × level).
 /// Emitted by generate_contig_summary_json; consumed by merge_contigs.
@@ -1871,7 +1885,7 @@ async fn generate_taxon_count_json_from_m8_impl(
                 }
 
                 let cluster_size = if strict_mate_weights {
-                    crate::pipelines::short_read_mngs::short_read_cluster_weight(
+                    short_read_cluster_weight(
                         &duplicate_clusters, read_id,
                     )?
                 } else {
@@ -3737,5 +3751,30 @@ mod initial_base_count_contract {
     #[test]
     fn initial_base_count_empty_output_is_valid() {
         apply_initial_base_count_contract(&mut []);
+    }
+}
+
+#[cfg(test)]
+mod short_read_cluster_weight_tests {
+    use super::*;
+
+    #[test]
+    fn exact_key_precedes_fragment_fallback() -> Result<()> {
+        let clusters = DashMap::new();
+        clusters.insert("read".into(), ClusterInfo { size: 7, members: vec![] });
+        clusters.insert("read/1".into(), ClusterInfo { size: 2, members: vec![] });
+        assert_eq!(short_read_cluster_weight(&clusters, "read")?, 7);
+        assert_eq!(short_read_cluster_weight(&clusters, "read/1")?, 2);
+        assert_eq!(short_read_cluster_weight(&clusters, "read/2")?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_nested_fallback_keys_fail() {
+        let clusters = DashMap::new();
+        clusters.insert("read".into(), ClusterInfo { size: 7, members: vec![] });
+        for id in ["missing", "missing/1", "read/1/1", "read/3"] {
+            assert!(short_read_cluster_weight(&clusters, id).is_err(), "{}", id);
+        }
     }
 }
