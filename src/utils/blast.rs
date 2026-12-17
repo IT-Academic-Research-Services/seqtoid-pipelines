@@ -1831,11 +1831,21 @@ async fn generate_taxon_count_json_from_m8_impl(
                 let read_id = hit_fields[0];
                 let hit_level: i32 = hit_fields[1].parse().unwrap_or(-1);
                 let hit_taxid: i32 = hit_fields[2].parse().unwrap_or(-1);
-                let hit_source_count_type = hit_fields
-                    .get(7)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
+                let hit_source_count_type = if strict_mate_weights {
+                    // This entry point consumes per-database refined summaries:
+                    // 7 initial fields, or those fields plus 5 contig fields.
+                    // Column 8 in the latter is a contig ID, NOT source metadata.
+                    anyhow::ensure!(count_type_upper == "NT" || count_type_upper == "NR",
+                        "Short-read refined counts require NT or NR, got {}", count_type);
+                    anyhow::ensure!(hit_fields.len() == 7 || hit_fields.len() == 12,
+                        "Invalid per-database refined summary for {}: expected 7 or 12 fields, got {}",
+                        read_id, hit_fields.len());
+                    None
+                } else {
+                    // Preserve the existing generic/merged caller contract.
+                    hit_fields.get(7).map(|s| s.trim())
+                        .filter(|s| !s.is_empty()).map(|s| s.to_string())
+                };
 
                 let m8 = match M8Record::parse_line_nt(m8_line)
                     .or_else(|_| M8Record::parse_line_nr(m8_line))
@@ -3776,5 +3786,72 @@ mod short_read_cluster_weight_tests {
         for id in ["missing", "missing/1", "read/1/1", "read/3"] {
             assert!(short_read_cluster_weight(&clusters, id).is_err(), "{}", id);
         }
+    }
+}
+
+#[cfg(test)]
+mod refined_summary_schema_tests {
+    use super::*;
+
+    async fn run_summary(summary: &str, db: &str, refined: bool) -> Result<Vec<serde_json::Value>> {
+        let (mt,mr)=mpsc::channel(1);let (ht,hr)=mpsc::channel(1);
+        mt.send(ParseOutput::Bytes(Bytes::from_static(
+            b"x/1\tACC\t99\t30\t0\t0\t1\t30\t1\t30\t1e-9\t50\n"))).await?;
+        ht.send(ParseOutput::Bytes(Bytes::from(format!("{}\n",summary)))).await?;
+        drop(mt);drop(ht);
+        let clusters=Arc::new(DashMap::new());
+        clusters.insert("x".into(),ClusterInfo{size:7,members:Vec::new()});
+        clusters.insert("x/1".into(),ClusterInfo{size:7,members:Vec::new()});
+        let lineage=Arc::new(AHashMap::from_iter([(11,[11,111,1111])]));
+        let (tx,mut rx)=mpsc::unbounded_channel();
+        let keep=Arc::new(|_:&[i32]|true);
+        if refined {
+            generate_short_read_refined_taxon_counts(ReceiverStream::new(mr),ReceiverStream::new(hr),
+                db,lineage,keep,clusters,tx,1,16).await?;
+        } else {
+            generate_taxon_count_json_from_m8(ReceiverStream::new(mr),ReceiverStream::new(hr),
+                db,lineage,keep,clusters,tx,1,16).await?;
+        }
+        let mut rows=Vec::new();
+        while let Some(item)=rx.recv().await {
+            let ParseOutput::Bytes(bytes)=item else {return Err(anyhow!("Expected count bytes"));};
+            rows.push(serde_json::from_slice(&bytes)?);
+        }
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn refined_contig_columns_never_become_source_metadata() -> Result<()> {
+        for db in ["NT","NR"] {
+            let initial=run_summary("x/1\t1\t11\tACC\t11\t111\t1111",db,true).await?;
+            let refined=run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNODE_1\tCONTIG_ACC\t11\t111\t1111",db,true).await?;
+            assert_eq!(initial.len(),3);assert_eq!(refined.len(),3);
+            for row in &refined {
+                assert!(row.get("source_count_type").map_or(true,|v|v.is_null()));
+                assert_eq!(row["unique_count"],1);assert_eq!(row["nonunique_count"],7);
+                assert_eq!(row["alignment_length"],30.0);
+                let previous=initial.iter().find(|x|x["tax_id"]==row["tax_id"]).unwrap();
+                assert_eq!(previous,row);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merged_nr_source_and_length_conversion_are_preserved() -> Result<()> {
+        let rows=run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNR","MERGED_NT_NR",false).await?;
+        assert_eq!(rows.len(),3);
+        for row in rows {
+            assert_eq!(row["source_count_type"],serde_json::json!(["NR"]));
+            assert_eq!(row["alignment_length"],90.0);
+            assert_eq!(row["unique_count"],1);assert_eq!(row["nonunique_count"],7);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refined_entry_rejects_merged_or_truncated_schema() {
+        assert!(run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNR","NR",true).await.is_err());
+        assert!(run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNODE_1\tACC","NT",true).await.is_err());
     }
 }
