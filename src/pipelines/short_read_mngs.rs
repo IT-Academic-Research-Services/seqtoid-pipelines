@@ -5616,6 +5616,50 @@ async fn generate_initial_annotated_fasta(
     ).await
 }
 
+/// Refined short-read records use the same explicit lookup envelope as initial
+/// records. Paired refined maps must already be mate-specific; ambiguous legacy
+/// fragment keys are rejected rather than silently assigned to both mates.
+async fn generate_refined_annotated_fasta_with_identity(
+    config: Arc<RunConfig>, input: ReceiverStream<ParseOutput>,
+    clusters: Arc<DashMap<String, ClusterInfo>>,
+    nt: AHashMap<String,String>, nr: AHashMap<String,String>, paired: bool,
+) -> Result<(
+    mpsc::Receiver<InitialAnnotatedRecord>, mpsc::Receiver<ParseOutput>,
+    mpsc::Receiver<ParseOutput>, Vec<JoinHandle<Result<()>>>,
+    Vec<oneshot::Receiver<Result<()>>>,
+)> {
+    if paired {
+        for key in nt.keys().chain(nr.keys()) {
+            anyhow::ensure!(key.ends_with("/1") || key.ends_with("/2"),
+                "Refined paired hit lacks mate provenance: {}", key);
+            let mate=if key.ends_with("/1") {1} else {2};
+            initial_nr_read_key(key,Some(mate))?;
+        }
+    }
+    let (mapped,unidentified,mut tasks,done)=generate_initial_annotation_stream_with_identity(
+        config.clone(),input,nt,nr,paired).await?;
+    let cap=(config.base_buffer_size/4).max(10_000);
+    let (expanded_tx,expanded_rx)=mpsc::channel(cap);
+    let (unique_tx,unique_rx)=mpsc::channel(cap);
+    tasks.push(tokio::spawn(async move {
+        let mut unidentified=ReceiverStream::new(unidentified);
+        while let Some(item)=unidentified.next().await {
+            let ParseOutput::Fasta(record)=item else {
+                return Err(anyhow!("Refined unidentified stream contains non-FASTA"));
+            };
+            let weight=short_read_cluster_weight(&clusters,record.id())?;
+            unique_tx.send(ParseOutput::Fasta(record.clone())).await
+                .map_err(|_| anyhow!("Refined unique unidentified receiver dropped"))?;
+            for _ in 0..weight {
+                expanded_tx.send(ParseOutput::Fasta(record.clone())).await
+                    .map_err(|_| anyhow!("Refined unidentified receiver dropped"))?;
+            }
+        }
+        Ok(())
+    }));
+    Ok((mapped,expanded_rx,unique_rx,tasks,done))
+}
+
 /// Production initial path: identity remains attached through mapped fanout.
 async fn generate_initial_annotated_fasta_with_identity(
     config: Arc<RunConfig>, input_stream: ReceiverStream<ParseOutput>,
@@ -12047,22 +12091,18 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         .await
         .map_err(|e| PipelineError::Other(anyhow!("Failed to create assembly dir: {}", e)))?;
 
-    // Non-host READS (WDL host_filter), not contigs
-    let nonhost_path = out_dir.join("nonhost_R1.fastq");
-    let nonhost_file = tokio::fs::File::open(&nonhost_path)
-        .await
-        .map_err(|e| {
-            PipelineError::Other(anyhow!("Failed to open nonhost_R1.fastq: {}", e))
-        })?;
-
-    let nonhost_rx = parse_bytes::<TokioFile>(nonhost_file, &config, StreamDataType::JustBytes)
-        .await
-        .map_err(|e| PipelineError::Other(anyhow!("parse_bytes nonhost failed: {}", e)))?;
-
-    let nonhost_stream = ReceiverStream::new(nonhost_rx);
-
-    let annot_concurrency =
-        compute_phase_concurrency(&config, "refined_annotate", 0.4, 4.0, 128, 8);
+    // Read both mates as complete FASTQ records, preserving original IDs and qualities.
+    let (nonhost_rx, refined_read_stats_task) = read_fastq(
+        non_host_r1_path.clone(), non_host_r2_path_opt.clone(),
+        PairingMode::Strict, None, u64::MAX, None, None,
+        "refined annotation - read nonhost mates", &config,
+    ).map_err(PipelineError::Other)?;
+    cleanup_tasks.push(tokio::spawn(async move {
+        refined_read_stats_task.await
+            .map_err(|e| anyhow!("Refined read task panicked: {}",e))??;
+        Ok(())
+    }));
+    let nonhost_stream=ReceiverStream::new(nonhost_rx);
 
     let (
         mapped_contigs_rx,
@@ -12070,13 +12110,9 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         unique_unidentified_rx,
         mut annot_tasks,
         mut annot_rxs,
-    ) = generate_annotated_fasta(
-        config.clone(),
-        nonhost_stream,
-        duplicate_clusters.clone(),
-        nt_refined_map,
-        nr_refined_map,
-        annot_concurrency,
+    ) = generate_refined_annotated_fasta_with_identity(
+        config.clone(), nonhost_stream, duplicate_clusters.clone(),
+        nt_refined_map, nr_refined_map, paired,
     )
         .await
         .map_err(|e| {
@@ -12116,6 +12152,10 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
             .next()
             .ok_or(PipelineError::EmptyStream)?;
 
+
+    let (refined_mapped_file_stream, refined_projection_task) = initial_records_to_fasta(
+        refined_mapped_file_stream, (config.base_buffer_size / 4).max(10_000));
+    cleanup_tasks.push(refined_projection_task);
 
     // Refined unidentified FASTA:
     //   branch 1 -> generate_taxid_fasta
@@ -12184,7 +12224,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         taxid_mapped_rx,
         taxid_combined_rx,
         taxid_main_task,
-    ) = generate_taxid_fasta(
+    ) = generate_initial_taxid_fasta(
         config.clone(),
         ReceiverStream::new(refined_mapped_taxid_stream),
         ReceiverStream::new(refined_unidentified_taxid_stream),
@@ -13240,6 +13280,68 @@ mod initial_mate_nt_join_tests {
         assert_eq!(unid_task.await?,vec![("x".to_owned(),b"AC".to_vec())]);
         for task in tasks {task.await??;} for rx in done {rx.await??;}
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn refined_both_mates_keep_distinct_keys_and_reach_taxid_output() -> Result<()> {
+        let config=create_test_run_config();
+        let (tx,rx)=mpsc::channel(1);
+        tx.send(ParseOutput::Bytes(Bytes::from_static(b"@x\nAC\n+\nII\n@x\nGT\n+\nHH\n"))).await?;
+        drop(tx);
+        let clusters=Arc::new(DashMap::new());
+        clusters.insert("x".into(),ClusterInfo{size:3,members:vec!["x".into()]});
+        let nt=AHashMap::from_iter([("x/1".into(),"NT1".into())]);
+        let nr=AHashMap::from_iter([("x/2".into(),"NR2".into())]);
+        let (mut mapped,unid,unique,tasks,done)=generate_refined_annotated_fasta_with_identity(
+            config.clone(),ReceiverStream::new(rx),clusters,nt,nr,true).await?;
+        let unid_task=tokio::spawn(collect(unid)); let unique_task=tokio::spawn(collect(unique));
+        let mut items=Vec::new(); while let Some(item)=mapped.recv().await {items.push(item);}
+        assert_eq!(items.len(),2);
+        assert_eq!(items[0].record.id(),"NR::NT:NT1:x");
+        assert_eq!(items[1].record.id(),"NR:NR2:NT::x");
+        assert_eq!(items[0].record.seq().as_ref(),b"AC");
+        assert_eq!(items[1].record.seq().as_ref(),b"GT");
+        assert_eq!((&items[0].nt_read_id,&items[0].nr_read_id),(&"x/1".to_owned(),&"x/1".to_owned()));
+        assert_eq!((&items[1].nt_read_id,&items[1].nr_read_id),(&"x/2".to_owned(),&"x/2".to_owned()));
+        assert!(unid_task.await?.is_empty()); assert!(unique_task.await?.is_empty());
+        for task in tasks {task.await??;} for rx in done {rx.await??;}
+        let (mapped_tx,mapped_rx)=mpsc::channel(2);
+        for item in items {mapped_tx.send(item).await?;} drop(mapped_tx);
+        let (utx,urx)=mpsc::channel(1);drop(utx);
+        let (ntx,nrx)=mpsc::channel(1);let (rtx,rrx)=mpsc::channel(1);
+        ntx.send(Arc::new(AHashMap::from_iter([("x/1".into(),(11,1))]))).await?;drop(ntx);
+        rtx.send(Arc::new(AHashMap::from_iter([("x/2".into(),(22,1))]))).await?;drop(rtx);
+        let lineage=Arc::new(AHashMap::from_iter([(11,[11,111,1111]),(22,[22,222,2222])]));
+        let (mapped,combined,task)=generate_initial_taxid_fasta(config,ReceiverStream::new(mapped_rx),
+            ReceiverStream::new(urx),nrx,rrx,lineage).await?;
+        let (mapped,combined)=tokio::join!(collect(mapped),collect(combined));task.await??;
+        assert_eq!(mapped.len(),2);assert_eq!(combined.len(),2);
+        let r1=mapped.iter().find(|(_,seq)| seq==b"AC").unwrap();
+        let r2=mapped.iter().find(|(_,seq)| seq==b"GT").unwrap();
+        assert!(r1.0.contains("species_nt:11:"));assert!(!r1.0.contains("species_nr:22:"));
+        assert!(r2.0.contains("species_nr:22:"));assert!(!r2.0.contains("species_nt:11:"));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn refined_unidentified_mates_expand_independently() -> Result<()> {
+        let (tx,rx)=mpsc::channel(1);
+        tx.send(ParseOutput::Bytes(Bytes::from_static(b"@x/1\nAC\n+\nII\n@x/2\nGT\n+\nII\n"))).await?;drop(tx);
+        let c=Arc::new(DashMap::new());c.insert("x".into(),ClusterInfo{size:3,members:vec!["x".into()]});
+        let (mut mapped,unid,unique,tasks,done)=generate_refined_annotated_fasta_with_identity(
+            create_test_run_config(),ReceiverStream::new(rx),c,AHashMap::new(),AHashMap::new(),true).await?;
+        let (unid,unique)=tokio::join!(collect(unid),collect(unique));assert!(mapped.recv().await.is_none());
+        assert_eq!(unique.len(),2);assert_eq!(unid.len(),6);
+        assert_eq!(unid.iter().filter(|(id,seq)|id=="x/1" && seq==b"AC").count(),3);
+        assert_eq!(unid.iter().filter(|(id,seq)|id=="x/2" && seq==b"GT").count(),3);
+        for task in tasks {task.await??;}for rx in done {rx.await??;}Ok(())
+    }
+    #[tokio::test]
+    async fn refined_rejects_ambiguous_paired_hit_map() -> Result<()> {
+        let (tx,rx)=mpsc::channel(1);drop(tx);
+        let result=generate_refined_annotated_fasta_with_identity(create_test_run_config(),
+            ReceiverStream::new(rx),Arc::new(DashMap::new()),
+            AHashMap::from_iter([("x".into(),"ambiguous".into())]),AHashMap::new(),true).await;
+        assert!(result.is_err());Ok(())
     }
 
 }
