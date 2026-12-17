@@ -13442,6 +13442,129 @@ mod initial_mate_nt_join_tests {
         writer.flush()?;Ok(())
     }
 
+
+    /// Synthetic mate-preserved NR calls through production summarization,
+    /// contig reassignment, artifact rewriting and duplicate-weighted counting.
+    #[tokio::test]
+    async fn integration_nr_existing_hit_refinement() -> Result<()> {
+        let config = create_test_run_config();
+        let row = |q: &str, a: &str| format!(
+            "{}\t{}\t99\t30\t0\t0\t1\t30\t1\t30\t1e-9\t100\n", q, a);
+        let originals = vec![
+            ("x/1", "OLD1", 11, 111, 1111),
+            ("x/2", "OLD2", 22, 222, 2222),
+            ("y/1", "OLD1", 11, 111, 1111),
+        ];
+        let clusters = Arc::new(DashMap::new());
+        for (id, size) in [("x", 7), ("y", 3)] {
+            clusters.insert(id.into(), ClusterInfo { size, members: vec![id.into()] });
+        }
+        let mut original_m8 = Vec::new();
+        let mut original_hits = Vec::new();
+        let (tx, rx) = mpsc::channel(8);
+        for (i, (id, acc, sp, gn, fm)) in originals.iter().enumerate() {
+            let m8 = row(id, acc);
+            let summary = format!("{}\t1\t{}\t{}\t{}\t{}\t{}\n", id, sp, acc, sp, gn, fm);
+            tx.send(ReducedRead { seq: i as u64 + 1, dedup: m8.as_bytes().to_vec(),
+                summary: summary.as_bytes().to_vec(), accession: acc.to_string() }).await?;
+            original_m8.push(m8); original_hits.push(summary);
+        }
+        drop(tx);
+        let (dict, mut accessions, _, n) = summarize_hits(
+            config.clone(), ReceiverStream::new(rx), clusters.clone(), 1).await?;
+        assert_eq!(n, 3);
+        assert_eq!(dict.len(), 3);
+        assert_eq!(dict["x/1"].species_taxid, 11);
+        assert_eq!(dict["x/2"].species_taxid, 22);
+        accessions.insert("NEW".into(), AccessionHit {
+            taxid: 33, genus_taxid: 333, family_taxid: 3333, count: 0 });
+        let dict = Arc::new(Mutex::new(dict));
+        // x/1 updates; its opposite mate remains untouched. y/2 is a genuine addition.
+        let mapping = Arc::new(HashMap::from([
+            ("x/1".to_string(), "contig".to_string()),
+            ("y/2".to_string(), "contig".to_string()),
+        ]));
+        let lineage = Arc::new(AHashMap::from_iter([
+            (11, [11,111,1111]), (22, [22,222,2222]), (33, [33,333,3333]),
+        ]));
+        let keep = Arc::new(|_: &[i32]| true);
+        let (lt, lr) = mpsc::channel(8);
+        let (bt, br) = mpsc::channel(8);
+        let (ut, ur) = mpsc::channel(8);
+        let (at, ar) = mpsc::channel(8);
+        update_read_dict(config.clone(), mapping,
+            integration_bytes(vec![row("contig", "NEW")]).await,
+            dict.clone(), lineage.clone(), Arc::new(accessions), keep.clone(),
+            "nr", lt, bt, ut, at).await?;
+        let (updates, _) = collect_line_map(ReceiverStream::new(ur)).await?;
+        let (adds, _) = collect_line_map(ReceiverStream::new(ar)).await?;
+        let (blast, _) = collect_line_map(ReceiverStream::new(br)).await?;
+        let (lin, _) = collect_line_map(ReceiverStream::new(lr)).await?;
+        assert_eq!(updates.len(), 1); assert!(updates.contains_key("x/1"));
+        assert_eq!(adds.len(), 1); assert!(adds.contains_key("y/2"));
+        assert_eq!(blast.len(), 2);
+        assert_eq!(lin.len(), 1);
+        assert_eq!(std::str::from_utf8(&lin["contig"])?.trim_end(), "contig\t33\t333\t3333");
+        {
+            let d = dict.lock().unwrap();
+            assert_eq!(d.len(), 4);
+            assert!(d["x/1"].from_assembly);
+            assert_eq!(d["x/1"].contig_species_taxid, 33);
+            assert_eq!(d["x/1"].accession_id, "OLD1"); // original evidence retained
+            assert!(!d["x/2"].from_assembly);
+            assert_eq!(d["x/2"].accession_id, "OLD2");
+            assert!(!d["y/1"].from_assembly);
+            assert_eq!(d["y/2"].accession_id, "NEW");
+            assert_eq!(d["y/2"].source_count_type.as_deref(), Some("NR"));
+        }
+        // These streams are consumed in lockstep. Independent hash-map
+        // iteration orders do not preserve the M8/summary pairing contract.
+        let strings = |m: AHashMap<String, Bytes>| -> Vec<String> {
+            let mut rows: Vec<_> = m.into_iter().collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows.into_iter()
+                .map(|(_, bytes)| String::from_utf8(bytes.to_vec()).unwrap())
+                .collect()
+        };
+        let (mt, mr) = mpsc::channel(8);
+        let (ht, hr) = mpsc::channel(8);
+        generate_m8_and_hit_summary(config,
+            integration_bytes(strings(updates)).await, integration_bytes(strings(adds)).await,
+            integration_bytes(strings(blast)).await, integration_bytes(original_hits.clone()).await,
+            integration_bytes(original_m8.clone()).await, mt, ht).await?;
+        let (m8, _) = collect_line_map(ReceiverStream::new(mr)).await?;
+        let (hits, _) = collect_line_map(ReceiverStream::new(hr)).await?;
+        assert_eq!(m8.len(), 4); assert_eq!(hits.len(), 4);
+        for (id, acc) in [("x/1","NEW"),("x/2","OLD2"),("y/1","OLD1"),("y/2","NEW")] {
+            assert_eq!(std::str::from_utf8(&m8[id])?.split('\t').nth(1), Some(acc));
+        }
+        assert_eq!(hits["x/2"].as_ref(), original_hits[1].as_bytes());
+        assert_eq!(hits["y/1"].as_ref(), original_hits[2].as_bytes());
+        assert_eq!(m8["x/2"].as_ref(), original_m8[1].as_bytes());
+        assert_eq!(m8["y/1"].as_ref(), original_m8[2].as_bytes());
+        for id in ["x/1", "y/2"] {
+            let f: Vec<_> = std::str::from_utf8(&hits[id])?.trim_end().split('\t').collect();
+            assert_eq!(f.len(), 12);
+            assert_eq!(&f[7..], &["contig","NEW","33","333","3333"]);
+        }
+        let (ct, mut cr) = mpsc::unbounded_channel();
+        crate::utils::blast::generate_short_read_refined_taxon_counts(
+            integration_bytes(strings(m8)).await, integration_bytes(strings(hits)).await,
+            "NR", lineage, keep, clusters, ct, 1, 16).await?;
+        let mut species = AHashMap::new();
+        while let Some(item) = cr.recv().await {
+            let bytes = item.to_bytes()?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if v["tax_level"] == 1 { species.insert(v["tax_id"].as_i64().unwrap(), v); }
+        }
+        assert_eq!(species.len(), 3);
+        for (taxid, unique, weighted) in [(11,1,3),(22,1,7),(33,2,10)] {
+            assert_eq!(species[&taxid]["unique_count"], unique);
+            assert_eq!(species[&taxid]["nonunique_count"], weighted);
+        }
+        Ok(())
+    }
+
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/short_read_refinement_audit_tests.rs"));
 
 }
