@@ -272,7 +272,8 @@ pub enum ReadCountingMode {
     CountAll,
     CountUnique,
 }
-pub const READ_COUNTING_MODE: ReadCountingMode = ReadCountingMode::CountUnique;
+// Match Python COUNT_ALL: report duplicate-weighted counts.
+pub const READ_COUNTING_MODE: ReadCountingMode = ReadCountingMode::CountAll;
 
 
 // For specifying which read (or read pairs are validated fore size.

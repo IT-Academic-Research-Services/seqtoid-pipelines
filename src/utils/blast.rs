@@ -588,7 +588,8 @@ pub fn process_record_pair(
     m8_bytes: &[u8],
     hit_bytes: &[u8],
     agg: &mut AHashMap<Vec<i32>, AggBucket>,
-    lineage_cache: &mut AHashMap<i32, Vec<i32>>,
+    lineage_cache: &mut AHashMap<(i32, i32), Vec<i32>>,
+    lineage_map: &AHashMap<Taxid, Lineage>,
     duplicate_clusters: &DashMap<String, ClusterInfo>,
     should_keep: &dyn Fn(&[i32]) -> bool,
     count_type: &str,
@@ -606,9 +607,6 @@ pub fn process_record_pair(
     let level: i32 = hit_fields[1].parse().unwrap_or(-1);
     let hit_taxid: i32 = hit_fields[2].parse().unwrap_or(-1);
 
-    if hit_taxid <= 0 {
-        return Ok(());
-    }
 
     // Prefer explicit arg; else column 8 from merge (source_count_type)
     let src: Option<&str> = source_count_type.or_else(|| {
@@ -634,20 +632,14 @@ pub fn process_record_pair(
         alen *= 3.0;
     }
 
-    let species: i32 = hit_fields[4].parse().unwrap_or(-1);
-    let genus: i32 = hit_fields[5].parse().unwrap_or(-1);
-    let family: i32 = hit_fields[6].parse().unwrap_or(-1);
-    let raw = vec![species, genus, family];
-
-    // level for validate_taxid_lineage: uses hit_level as-is (may be -1)
-    let level_u8: u8 = if level > 0 { level as u8 } else { 0 };
-
-    let cleaned = if let Some(cached) = lineage_cache.get(&hit_taxid) {
+    let cache_key = (hit_taxid, level);
+    let cleaned = if let Some(cached) = lineage_cache.get(&cache_key) {
         cached.clone()
     } else {
-        let c = validate_taxid_lineage(&raw, hit_taxid, level_u8);
-        lineage_cache.insert(hit_taxid, c.clone());
-        c
+        let raw = lineage_map.get(&hit_taxid).copied().unwrap_or([-100, -200, -300]);
+        let cleaned = validate_taxid_lineage(&raw, hit_taxid, level);
+        lineage_cache.insert(cache_key, cleaned.clone());
+        cleaned
     };
 
     if !should_keep(&cleaned) {
@@ -1486,7 +1478,7 @@ where
         let lineage = lineage_map
             .get(&taxid)
             .cloned()
-            .unwrap_or([-1i32; 3]);
+            .unwrap_or([-100i32, -200, -300]);
 
         resolved.push((hit, taxid, lineage));
     }
@@ -1553,7 +1545,7 @@ where
             .map(|x| x as i32)
             .unwrap_or(-1);
         if t > 0 {
-            let lin = lineage_map.get(&t).cloned().unwrap_or([-1i32; 3]);
+            let lin = lineage_map.get(&t).cloned().unwrap_or([-100i32, -200, -300]);
             (lin[0], lin[1], lin[2])
         } else {
             (-1, -1, -1)
@@ -1822,10 +1814,6 @@ pub async fn generate_taxon_count_json_from_m8(
                     ));
                 }
 
-                if hit_taxid <= 0 {
-                    skipped += 1;
-                    continue;
-                }
 
                 let mut alignment_length = m8.alen as f64;
                 // Python: merged_NT_NR + NR → ×3 (not used in per-db blast_contigs path)
@@ -1845,8 +1833,8 @@ pub async fn generate_taxon_count_json_from_m8(
                 let raw_lineage = lineage_map
                     .get(&hit_taxid)
                     .cloned()
-                    .unwrap_or([-1i32; 3]);
-                let cleaned = validate_taxid_lineage(&raw_lineage, hit_taxid, hit_level as u8);
+                    .unwrap_or([-100i32, -200, -300]);
+                let cleaned = validate_taxid_lineage(&raw_lineage, hit_taxid, hit_level);
 
                 if !should_keep_filter(&cleaned) {
                     skipped += 1;
@@ -1966,6 +1954,37 @@ pub async fn generate_taxon_count_json_from_m8(
     Ok(())
 }
 
+/// Initial short-read counts follow Python's absent read_to_base_count contract.
+/// Keep the shared aggregator (including merged callers) unchanged.
+pub async fn generate_initial_taxon_counts(
+    config: Arc<RunConfig>,
+    pairs: impl Stream<Item = ReducedRead> + Unpin + Send,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+    should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
+    count_type: String,
+    source_count_type: Option<String>,
+) -> Result<Vec<TaxonCount>, PipelineError> {
+    let mut rows = generate_taxon_counts(
+        config,
+        pairs,
+        duplicate_clusters,
+        lineage_map,
+        should_keep_filter,
+        count_type,
+        source_count_type,
+    ).await?;
+    apply_initial_base_count_contract(&mut rows);
+    Ok(rows)
+}
+
+/// Applied only at the initial-count output boundary.
+fn apply_initial_base_count_contract(rows: &mut [TaxonCount]) {
+    for row in rows {
+        row.base_count = 0;
+    }
+}
+
 /// Generates taxonomic counts from a called m8 stream.
 ///
 /// # Arguments
@@ -1985,6 +2004,7 @@ pub async fn generate_taxon_counts(
     config: Arc<RunConfig>,
     mut pairs: impl Stream<Item = ReducedRead> + Unpin + Send,
     duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
     should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
     count_type: String,
     source_count_type: Option<String>,
@@ -2016,13 +2036,14 @@ pub async fn generate_taxon_counts(
         .enumerate()
         .map(|(worker_idx, mut rx)| {
             let dup = duplicate_clusters.clone();
+            let lineage_map = lineage_map.clone();
             let keep = should_keep_filter.clone();
             let src = source_count_type.clone();
             let ct = count_type.clone();
 
             tokio::spawn(async move {
                 let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::new();
-                let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::new();
+                let mut lineage_cache: AHashMap<(i32, i32), Vec<i32>> = AHashMap::new();
                 let mut batches = 0usize;
                 let mut total_pairs = 0usize;
                 let start = Instant::now();
@@ -2038,6 +2059,7 @@ pub async fn generate_taxon_counts(
                             hit_bytes.as_ref(),
                             &mut agg,
                             &mut lineage_cache,
+                            &lineage_map,
                             &dup,
                             &*keep,
                             &ct,
@@ -2210,7 +2232,7 @@ pub async fn compute_merged_taxon_counts(
     nt_contig_summary: Vec<ContigSummaryEntry>,
     mut nr_pairs: impl Stream<Item = ReducedRead> + Unpin + Send,
     nr_contig_summary: Vec<ContigSummaryEntry>,
-    _lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
     should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
     duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
     merged_m8_path: PathBuf,
@@ -2565,6 +2587,7 @@ pub async fn compute_merged_taxon_counts(
                 merged_pair_rx
             ),
             duplicate_clusters,
+            lineage_map,
             should_keep_filter,
             "merged_NT_NR".to_string(),
             None,
@@ -3250,7 +3273,7 @@ mod tests {
     #[test]
     fn test_process_record_pair_skips_malformed_or_invalid_hits() {
         let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::default();
-        let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::default();
+        let mut lineage_cache: AHashMap<(i32, i32), Vec<i32>> = AHashMap::default();
         let duplicate_clusters: DashMap<String, ClusterInfo> = DashMap::new();
         let should_keep = |_: &[i32]| true;
 
@@ -3262,6 +3285,7 @@ mod tests {
             bad_hit,
             &mut agg,
             &mut lineage_cache,
+            &AHashMap::from_iter([(1, [1, 10, 100])]),
             &duplicate_clusters,
             &should_keep,
             "NT",
@@ -3275,7 +3299,7 @@ mod tests {
     #[test]
     fn test_process_record_pair_populates_aggregations() {
         let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::default();
-        let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::default();
+        let mut lineage_cache: AHashMap<(i32, i32), Vec<i32>> = AHashMap::default();
         let duplicate_clusters: DashMap<String, ClusterInfo> = DashMap::new();
         duplicate_clusters.insert(
             "read1".to_string(),
@@ -3291,6 +3315,7 @@ mod tests {
             hit,
             &mut agg,
             &mut lineage_cache,
+            &AHashMap::from_iter([(1, [1, 10, 100])]),
             &duplicate_clusters,
             &should_keep,
             "NT",
@@ -3309,7 +3334,7 @@ mod tests {
     #[test]
     fn test_process_record_pair_multiplies_nr_alignment_length_for_merged_nt_nr() {
         let mut agg: AHashMap<Vec<i32>, AggBucket> = AHashMap::default();
-        let mut lineage_cache: AHashMap<i32, Vec<i32>> = AHashMap::default();
+        let mut lineage_cache: AHashMap<(i32, i32), Vec<i32>> = AHashMap::default();
         let duplicate_clusters: DashMap<String, ClusterInfo> = DashMap::new();
         duplicate_clusters.insert(
             "read1".to_string(),
@@ -3325,6 +3350,7 @@ mod tests {
             hit,
             &mut agg,
             &mut lineage_cache,
+            &AHashMap::from_iter([(1, [1, 10, 100])]),
             &duplicate_clusters,
             &should_keep,
             "merged_NT_NR",
@@ -3479,6 +3505,7 @@ mod tests {
         let hit = format!("{}\t1\t{}\tACC1\t{}\t10\t100", id, taxid, taxid);
         process_record_pair(
             m8.as_bytes(), hit.as_bytes(), agg, &mut AHashMap::new(),
+            &AHashMap::from_iter([(taxid, [taxid, 10, 100])]),
             clusters, &|_| true, count_type, None,
         )
     }
@@ -3544,4 +3571,139 @@ mod tests {
         assert_eq!(bucket.base_count, 300);
     }
 
+}
+
+#[cfg(test)]
+mod python_lineage_count_parity {
+    use super::*;
+    #[test]
+    fn count_lineage_uses_database_and_cache_includes_signed_level() {
+        let map = AHashMap::from_iter([(42, [11, 22, 33]), (0, [0, 22, 33])]);
+        let clusters = DashMap::new();
+        clusters.insert("read".to_string(), ClusterInfo { size: 1, members: vec![] });
+        let m8 = b"read\tACC\t99\t100\t0\t0\t1\t100\t1\t100\t1e-20\t200";
+        let mut cache = AHashMap::new();
+        for (taxid, level, expected) in [
+            (42, 1, vec![11, 22, 33]),
+            (42, 2, vec![-100000042, 22, 33]),
+            (42, 3, vec![-100000042, -200000042, 33]),
+            (42, -1, vec![11, 22, 33]),
+            (42, 0, vec![11, 22, 33]),
+            (0, 1, vec![0, 22, 33]),
+            (-1, -1, vec![-100, -200, -300]),
+            (999, 1, vec![-100, -200, -300]),
+            (42, 1, vec![11, 22, 33]),
+        ] {
+            let hit = format!("read\t{}\t{}\tACC\t9991\t9992\t9993", level, taxid);
+            let mut agg = AHashMap::new();
+            process_record_pair(m8, hit.as_bytes(), &mut agg, &mut cache,
+                &map, &clusters, &|_| true, "NT", None).unwrap();
+            assert!(agg.contains_key(&expected), "taxid={} level={} keys={:?}",
+                taxid, level, agg.keys().collect::<Vec<_>>());
+            assert!(!agg.contains_key(&vec![9991, 9992, 9993]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod duplicate_weighted_count_policy {
+    use super::*;
+
+    #[test]
+    fn reports_weighted_count_without_reweighting_metrics() {
+        assert!(READ_COUNTING_MODE == ReadCountingMode::CountAll);
+        for db in ["NT", "NR", "merged_NT_NR"] {
+            for key in [vec![11, 22, 33], vec![22, 33], vec![33]] {
+                for (unique, weighted) in [(3u64, 12u64), (3, 3)] {
+                    let mut bucket = AggBucket::default();
+                    bucket.unique_count = unique;
+                    bucket.nonunique_count = weighted;
+                    bucket.base_count = 987;
+                    bucket.sum_percent_identity = 270.0;
+                    bucket.sum_alignment_length = 300.0;
+                    bucket.sum_e_value = -60.0;
+                    let mut agg = AHashMap::default();
+                    agg.insert(key.clone(), bucket);
+                    let rows = build_taxon_counts_list(agg, db);
+                    assert_eq!(rows.len(), 1);
+                    let row = &rows[0];
+                    assert_eq!(row.count, weighted);
+                    assert_eq!(row.unique_count, unique);
+                    assert_eq!(row.nonunique_count, weighted);
+                    assert_eq!(row.dcr, weighted as f64 / unique as f64);
+                    assert_eq!(row.percent_identity, 90.0);
+                    assert_eq!(row.alignment_length, 100.0);
+                    assert_eq!(row.e_value, -20.0);
+                    assert_eq!(row.base_count, 987);
+                    assert_eq!(row.tax_id, key[0]);
+                    assert_eq!(row.tax_level, (4 - key.len()) as u8);
+                    assert_eq!(row.count_type, db);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod initial_base_count_contract {
+    use super::*;
+
+    #[test]
+    fn initial_base_count_zero_preserves_every_other_serialized_field() {
+        for db in ["NT", "NR"] {
+            let mut agg = AHashMap::new();
+            for key in [vec![11, 22, 33], vec![22, 33], vec![33]] {
+                let mut bucket = AggBucket::default();
+                bucket.unique_count = 2;
+                bucket.nonunique_count = 7;
+                bucket.base_count = 850;
+                bucket.sum_percent_identity = 180.0;
+                bucket.sum_alignment_length = 250.0;
+                bucket.sum_e_value = -60.0;
+                bucket.source_count_type.insert("NT".to_string());
+                bucket.source_count_type.insert("NR".to_string());
+                agg.insert(key, bucket);
+            }
+            let generic = build_taxon_counts_list(agg, db);
+            let mut initial = generic.clone();
+            apply_initial_base_count_contract(&mut initial);
+            assert_eq!(initial.len(), 3);
+            for (before, after) in generic.iter().zip(&initial) {
+                assert_eq!(before.base_count, 850);
+                assert_eq!(after.base_count, 0);
+                let mut expected = serde_json::to_value(before).unwrap();
+                expected["base_count"] = serde_json::json!(0);
+                assert_eq!(serde_json::to_value(after).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn generic_merged_base_count_and_nr_metric_scaling_are_unchanged() {
+        let clusters = DashMap::new();
+        clusters.insert("read".to_string(),
+            ClusterInfo { size: 4, members: vec!["read".to_string()] });
+        let mut agg = AHashMap::new();
+        process_record_pair(
+            b"read\tACC\t90\t100\t0\t0\t1\t100\t1\t100\t1e-20\t200",
+            b"read\t1\t11\tACC\t11\t22\t33",
+            &mut agg, &mut AHashMap::new(),
+            &AHashMap::from_iter([(11, [11, 22, 33])]),
+            &clusters, &|_| true, "merged_NT_NR", Some("NR"),
+        ).unwrap();
+        let rows = build_taxon_counts_list(agg, "merged_NT_NR");
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row.base_count, 400);
+            assert_eq!(row.unique_count, 1);
+            assert_eq!(row.nonunique_count, 4);
+            assert_eq!(row.count, 4);
+            assert_eq!(row.alignment_length, 300.0);
+        }
+    }
+
+    #[test]
+    fn initial_base_count_empty_output_is_valid() {
+        apply_initial_base_count_contract(&mut []);
+    }
 }
