@@ -13421,10 +13421,20 @@ mod initial_mate_nt_join_tests {
         anyhow::ensure!(!output.exists(),"Audit output already exists: {}",output.display());
         let clusters=Arc::new(DashMap::new());
         let mut lines=TokioBufReader::new(TokioFile::open(cluster_path).await?).lines();
+        let header=lines.next_line().await?.ok_or_else(||anyhow!("Empty cluster metadata file"))?;
+        anyhow::ensure!(header == "representative read id\tcluster size",
+            "Unexpected cluster metadata header: {:?}",header);
+        let mut line_number=1u64;
         while let Some(line)=lines.next_line().await? {
-            let (weight,id)=line.split_once(char::is_whitespace).ok_or_else(||anyhow!("Malformed cluster row"))?;
-            let id=id.trim();anyhow::ensure!(!id.is_empty(),"Empty cluster ID");
-            anyhow::ensure!(clusters.insert(id.into(),ClusterInfo{size:weight.parse()?,members:Vec::new()}).is_none(),"Duplicate cluster ID {}",id);
+            line_number+=1;
+            let fields:Vec<_>=line.split('\t').collect();
+            anyhow::ensure!(fields.len()==2,"Malformed cluster row {}",line_number);
+            let id=fields[0];
+            anyhow::ensure!(!id.is_empty() && !id.chars().any(char::is_whitespace),
+                "Invalid cluster ID at row {}",line_number);
+            let size:u64=fields[1].parse().map_err(|e|anyhow!("Invalid cluster size at row {}: {}",line_number,e))?;
+            anyhow::ensure!(size>0,"Zero cluster size at row {}",line_number);
+            anyhow::ensure!(clusters.insert(id.into(),ClusterInfo{size,members:Vec::new()}).is_none(),"Duplicate cluster ID {}",id);
         }
         let (tx,rx)=mpsc::channel(8);
         let producer=tokio::spawn(async move {
