@@ -13438,6 +13438,8 @@ mod initial_mate_nt_join_tests {
         writer.flush()?;Ok(())
     }
 
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/short_read_refinement_audit_tests.rs"));
+
 }
 
 
