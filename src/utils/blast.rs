@@ -1716,6 +1716,34 @@ fn parse_read_taxid_from_hitsummary(line: &str) -> Option<(String, i32)> {
 ///
 /// Result<()>: success or error
 pub async fn generate_taxon_count_json_from_m8(
+    m8_stream_rx: ReceiverStream<ParseOutput>,
+    hit_summary_stream_rx: ReceiverStream<ParseOutput>,
+    db_type: &str,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+    should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    output_tx: mpsc::UnboundedSender<ParseOutput>,
+    _concurrency: usize,      // call-site compat; global agg is sequential
+    _batch_size_lines: usize, // call-site compat
+) -> Result<()> {
+    generate_taxon_count_json_from_m8_impl(m8_stream_rx, hit_summary_stream_rx, db_type, lineage_map, should_keep_filter, duplicate_clusters, output_tx, _concurrency, _batch_size_lines, false).await
+}
+
+pub async fn generate_short_read_refined_taxon_counts(
+    m8_stream_rx: ReceiverStream<ParseOutput>,
+    hit_summary_stream_rx: ReceiverStream<ParseOutput>,
+    db_type: &str,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+    should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    output_tx: mpsc::UnboundedSender<ParseOutput>,
+    _concurrency: usize,      // call-site compat; global agg is sequential
+    _batch_size_lines: usize, // call-site compat
+) -> Result<()> {
+    generate_taxon_count_json_from_m8_impl(m8_stream_rx, hit_summary_stream_rx, db_type, lineage_map, should_keep_filter, duplicate_clusters, output_tx, _concurrency, _batch_size_lines, true).await
+}
+
+async fn generate_taxon_count_json_from_m8_impl(
     mut m8_stream_rx: ReceiverStream<ParseOutput>,
     mut hit_summary_stream_rx: ReceiverStream<ParseOutput>,
     db_type: &str,
@@ -1725,6 +1753,7 @@ pub async fn generate_taxon_count_json_from_m8(
     output_tx: mpsc::UnboundedSender<ParseOutput>,
     _concurrency: usize,      // call-site compat; global agg is sequential
     _batch_size_lines: usize, // call-site compat
+    strict_mate_weights: bool,
 ) -> Result<()> {
     // Python: zip HitSummary × m8, assert same read_id, global aggregation tree.
     const MIN_HIT_FIELDS: usize = 7;
@@ -1841,10 +1870,13 @@ pub async fn generate_taxon_count_json_from_m8(
                     continue;
                 }
 
-                let cluster_size = duplicate_clusters
-                    .get(read_id)
-                    .map(|e| e.value().size)
-                    .unwrap_or(1);
+                let cluster_size = if strict_mate_weights {
+                    crate::pipelines::short_read_mngs::short_read_cluster_weight(
+                        &duplicate_clusters, read_id,
+                    )?
+                } else {
+                    duplicate_clusters.get(read_id).map(|e| e.value().size).unwrap_or(1)
+                };
 
                 // Aggregate up the tree (chomp lowest rank each step)
                 let mut agg_key: Vec<i32> = cleaned.to_vec();

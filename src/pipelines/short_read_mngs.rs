@@ -97,7 +97,7 @@ use crate::utils::file::{
 };
 use crate::utils::paf::paf_to_m8;
 use crate::utils::plotting::plot_insert_sizes;
-use crate::utils::sambam::{compute_insert_size_stats_from_bam, generate_info_from_bam_stream, generate_assembly_coverage};
+use crate::utils::sambam::{compute_insert_size_stats_from_bam, generate_assembly_coverage};
 use crate::utils::streams::deinterleave_fastq_stream_to_fifos;
 use crate::utils::streams::{
     batch_rayon_process, deinterleave_fastq_stream, fanout_to_channels, join_with_error_handling,
@@ -6816,110 +6816,101 @@ async fn process_assembly(
 }
 
 
-/// Short-read-specific wrapper around the generic BAM read-to-contig
-/// bookkeeping.
-///
-/// The generic function performs the common work:
-///   * global first-seen read-ID deduplication
-///   * read_id -> contig mapping
-///   * unique read counts per contig
-///   * unweighted contig statistics
-///   * minimum-contig-size filtering
-///
-/// Short reads additionally weight each representative read by the size of
-/// its duplicate cluster, reproducing the legacy
-/// `generate_info_from_sam(..., duplicate_cluster_sizes_path=...)` behavior.
+/// Resolve duplicate metadata without collapsing mate-specific assignment keys.
+pub(crate) fn short_read_cluster_weight(
+    clusters: &DashMap<String, ClusterInfo>, read_id: &str,
+) -> Result<u64> {
+    if let Some(entry) = clusters.get(read_id) { return Ok(entry.value().size); }
+    let base = read_id.strip_suffix("/1").or_else(|| read_id.strip_suffix("/2"));
+    if let Some(base) = base {
+        anyhow::ensure!(!base.ends_with("/1") && !base.ends_with("/2"),
+            "Nested mate identity in duplicate lookup: {}", read_id);
+        if let Some(entry) = clusters.get(base) { return Ok(entry.value().size); }
+    }
+    Err(anyhow!("Missing duplicate-cluster metadata for read {}", read_id))
+}
+
+/// Only primary records define read assignments. Mate-unmapped and proper-pair
+/// bits do not decide whether THIS read is mapped; SAM bit 0x4 does.
+fn short_read_primary_identity(name: &str, flags: u16) -> Result<Option<String>> {
+    if flags & (0x100 | 0x800) != 0 { return Ok(None); }
+    anyhow::ensure!(!name.is_empty() && name != "*", "Missing assembly read name");
+    if flags & 0x1 == 0 {
+        anyhow::ensure!(flags & (0x40 | 0x80) == 0,
+            "Unpaired assembly record has mate flags: {}", name);
+        return Ok(Some(name.to_owned()));
+    }
+    let mate = match flags & (0x40 | 0x80) {
+        0x40 => 1, 0x80 => 2,
+        _ => return Err(anyhow!("Invalid paired assembly mate flags for {}: {}",name,flags)),
+    };
+    Ok(Some(initial_nr_read_key(name, Some(mate))?))
+}
+
+#[derive(Default)]
+struct ShortReadAssemblyAssignments {
+    seen: HashSet<String>,
+    read2contig: HashMap<String,String>,
+    weighted: HashMap<String,u64>,
+    unique: HashMap<String,usize>,
+}
+impl ShortReadAssemblyAssignments {
+    fn observe(&mut self, name: &str, flags: u16, contig: Option<&str>,
+        clusters: &DashMap<String,ClusterInfo>) -> Result<()> {
+        let Some(key) = short_read_primary_identity(name,flags)? else { return Ok(()); };
+        anyhow::ensure!(self.seen.insert(key.clone()),
+            "Multiple primary assembly records for {}",key);
+        // Unmapped records may carry their mapped mate's RNAME. Never assign it.
+        if flags & 0x4 != 0 { return Ok(()); }
+        let contig = contig.filter(|c| *c != "*")
+            .ok_or_else(|| anyhow!("Mapped assembly record {} has no reference",key))?;
+        let weight=short_read_cluster_weight(clusters,&key)?;
+        self.read2contig.insert(key,contig.to_owned());
+        *self.unique.entry(contig.to_owned()).or_default() += 1;
+        *self.weighted.entry(contig.to_owned()).or_default() += weight;
+        Ok(())
+    }
+    fn finish(mut self, minimum: u64) -> (HashMap<String,String>,HashMap<String,u64>,HashMap<String,usize>) {
+        // Preserve the established contract: threshold filters statistics, not
+        // the assignment map. Downstream refinement can still inspect all maps.
+        self.weighted.retain(|c,_| self.unique[c] as u64 >= minimum);
+        self.unique.retain(|_,n| *n as u64 >= minimum);
+        (self.read2contig,self.weighted,self.unique)
+    }
+}
+
+/// Short-read-only BAM bookkeeping. Shared/long-read helper is unchanged.
+/// Retains paired Bowtie2 alignments and qualities, but counts primary mates
+/// independently and uses fragment metadata only for duplicate weighting.
 pub async fn generate_short_read_info_from_bam_stream(
     rx: mpsc::Receiver<ParseOutput>,
     duplicate_clusters: &Arc<DashMap<String, ClusterInfo>>,
     min_contig_size: u64,
-) -> Result<(
-    HashMap<String, String>, // read2contig
-    HashMap<String, u64>,    // cluster-adjusted contig_stats
-    HashMap<String, usize>,  // contig_unique_counts
-)> {
-    let (
-        read2contig,
-        unweighted_contig_stats,
-        contig_unique_counts,
-    ) = generate_info_from_bam_stream(
-        rx,
-        min_contig_size,
-    )
-        .await?;
-
-    // Start from zero and reconstruct the cluster-weighted contig counts
-    // from the generic read-to-contig mapping.
-    //
-    // Only retained contigs are included. The generic function has already
-    // applied min_contig_size to the unique-read counts.
-    let retained_contigs: HashSet<String> =
-        unweighted_contig_stats.keys().cloned().collect();
-
-    let mut contig_stats: HashMap<String, u64> =
-        unweighted_contig_stats
-            .keys()
-            .map(|contig| (contig.clone(), 0u64))
-            .collect();
-
-    for (read_id, contig_name) in &read2contig {
-        if !retained_contigs.contains(contig_name) {
-            continue;
-        }
-
-        let cluster_size = match duplicate_clusters.get(read_id) {
-            Some(entry) => entry.value().size,
-
-            None => {
-                // Match legacy get_read_cluster_size():
-                // if the exact read ID is absent, strip the final two
-                // characters and try that key. The result must exist, and
-                // the stripped suffix must be /1 or /2.
-                if read_id.len() < 2 {
-                    return Err(anyhow!(
-                        "Read ID not found in duplicate cluster sizes dict: {}",
-                        read_id
-                    ));
-                }
-
-                let suffix = &read_id[read_id.len() - 2..];
-                let prefix = &read_id[..read_id.len() - 2];
-
-                if suffix != "/1" && suffix != "/2" {
-                    return Err(anyhow!(
-                        "Read ID not found in duplicate cluster sizes dict: {}",
-                        read_id
-                    ));
-                }
-
-                duplicate_clusters
-                    .get(prefix)
-                    .map(|entry| entry.value().size)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Read ID not found in duplicate cluster sizes dict: {}",
-                            read_id
-                        )
-                    })?
-            }
+) -> Result<(HashMap<String,String>,HashMap<String,u64>,HashMap<String,usize>)> {
+    let bytes=ReceiverStream::new(rx).map(|item| match item {
+        ParseOutput::Bytes(bytes) => Ok::<_,std::io::Error>(bytes),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            "Assembly BAM stream contains non-byte data")),
+    });
+    let mut reader=BamAsyncReader::new(StreamReader::new(bytes));
+    let header=reader.read_header().await?;
+    let mut record=Record::default();
+    let mut assignments=ShortReadAssemblyAssignments::default();
+    while reader.read_record(&mut record).await? > 0 {
+        let flags=u16::from(record.flags());
+        if flags & (0x100 | 0x800) != 0 { continue; }
+        let name=record.name().ok_or_else(|| anyhow!("Missing assembly BAM QNAME"))?;
+        let name=std::str::from_utf8(name.as_ref())?;
+        let contig=if flags & 0x4 != 0 { None } else {
+            let rid=record.reference_sequence_id()
+                .ok_or_else(|| anyhow!("Mapped assembly record {} has no reference ID",name))??;
+            let (reference,_)=header.reference_sequences().get_index(rid)
+                .ok_or_else(|| anyhow!("Invalid assembly reference ID {}",rid))?;
+            Some(reference.to_string())
         };
-
-        *contig_stats
-            .entry(contig_name.clone())
-            .or_insert(0) += cluster_size;
+        assignments.observe(name,flags,contig.as_deref(),duplicate_clusters)?;
     }
-
-    info!(
-        "generate_short_read_info_from_bam_stream: {} mapped reads, {} retained contigs",
-        read2contig.len(),
-        contig_stats.len()
-    );
-
-    Ok((
-        read2contig,
-        contig_stats,
-        contig_unique_counts,
-    ))
+    Ok(assignments.finish(min_contig_size))
 }
 
 /// Fixes FASTA header by removing leading comma in description if present.
@@ -7271,10 +7262,7 @@ async fn summarize_hits(
                 {
                     tr.fetch_add(1, AtomicOrdering::Relaxed);
 
-                    let cluster_size: u64 = dup_clusters
-                        .get(&read_id)
-                        .map(|e| e.value().size)
-                        .unwrap_or(1);
+                    let cluster_size = short_read_cluster_weight(&dup_clusters, &read_id)?;
 
                     local_read_dict.insert(
                         read_id.clone(),
@@ -7734,10 +7722,7 @@ async fn generate_contig_summary_json(
                 continue;
             }
 
-            let cluster_size = duplicate_clusters
-                .get(read_id.as_str())
-                .map(|e| e.value().size)
-                .unwrap_or(1u64);
+            let cluster_size = short_read_cluster_weight(&duplicate_clusters, read_id)?;
 
             let sp = species_summary
                 .entry(species_taxid)
@@ -8835,7 +8820,7 @@ async fn blast_contigs(
 
     let counts_handle = tokio::spawn({
         let t0 = Instant::now();
-        let fut = generate_taxon_count_json_from_m8(
+        let fut = crate::utils::blast::generate_short_read_refined_taxon_counts(
             ReceiverStream::new(refined_m8_for_counts_rx),
             ReceiverStream::new(refined_hit_for_counts_rx),
             db_type,
@@ -13257,4 +13242,60 @@ mod initial_mate_nt_join_tests {
         Ok(())
     }
 
+}
+
+
+#[cfg(test)]
+mod short_read_assembly_mate_tests {
+    use super::*;
+    fn clusters() -> DashMap<String,ClusterInfo> {
+        let c=DashMap::new();
+        c.insert("x".into(),ClusterInfo{size:7,members:vec!["x".into()]}); c
+    }
+    #[test]
+    fn mates_on_different_contigs_both_survive_with_fragment_weight() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",65,Some("A"),&c)?; a.observe("x",129,Some("B"),&c)?;
+        let (m,w,u)=a.finish(1);
+        assert_eq!(m["x/1"],"A"); assert_eq!(m["x/2"],"B");
+        assert_eq!(w["A"],7); assert_eq!(w["B"],7);
+        assert_eq!(u["A"],1); assert_eq!(u["B"],1); Ok(())
+    }
+    #[test]
+    fn same_contig_counts_two_reads_not_one_fragment() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",99,Some("A"),&c)?; a.observe("x",147,Some("A"),&c)?;
+        let (m,w,u)=a.finish(2); assert_eq!(m.len(),2);
+        assert_eq!(w["A"],14); assert_eq!(u["A"],2); Ok(())
+    }
+    #[test]
+    fn unmapped_mate_does_not_inherit_rname_and_nonprimary_is_ignored() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",65|0x100,Some("WRONG"),&c)?;
+        a.observe("x",65|0x800,Some("WRONG"),&c)?;
+        a.observe("x",73,Some("A"),&c)?;
+        a.observe("x",133,Some("A"),&c)?;
+        let (m,w,_)=a.finish(1); assert_eq!(m.len(),1);
+        assert!(!m.contains_key("x/2")); assert_eq!(w["A"],7); Ok(())
+    }
+    #[test]
+    fn threshold_filters_stats_not_assignment_map() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",65,Some("A"),&c)?;
+        let (m,w,u)=a.finish(4); assert_eq!(m.len(),1);
+        assert!(w.is_empty() && u.is_empty()); Ok(())
+    }
+    #[test]
+    fn invalid_identity_duplicate_primary_and_missing_metadata_fail() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        assert!(short_read_primary_identity("x",1).is_err());
+        assert!(short_read_primary_identity("x",1|64|128).is_err());
+        assert!(short_read_primary_identity("x/2",65).is_err());
+        assert_eq!(short_read_primary_identity("x/1",65)?,Some("x/1".into()));
+        assert_eq!(short_read_primary_identity("x",0)?,Some("x".into()));
+        a.observe("x",65,Some("A"),&c)?;
+        assert!(a.observe("x",65,Some("A"),&c).is_err());
+        assert!(short_read_cluster_weight(&c,"missing/1").is_err());
+        assert_eq!(short_read_cluster_weight(&c,"x/2")?,7); Ok(())
+    }
 }
