@@ -5206,6 +5206,9 @@ async fn diamond_non_host_align(
                 error: e.to_string(),
             })?;
 
+    let paired_nr = r2_path_opt.is_some();
+    let mut nr_parts = Vec::new();
+
     // Run R1.
     let r1_m8 = run_diamond_single_file(
         config.clone(),
@@ -5214,6 +5217,8 @@ async fn diamond_non_host_align(
         "nr_r1",
     )
         .await?;
+
+    nr_parts.push((r1_m8, paired_nr.then_some(1u8)));
 
     // Run R2 (if present), using the same shared Diamond parameter
     // construction and the same machine-local resource values.
@@ -5233,13 +5238,14 @@ async fn diamond_non_host_align(
                     error: e.to_string(),
                 })?;
 
-        let _r2_m8 = run_diamond_single_file(
+        let r2_m8 = run_diamond_single_file(
             config.clone(),
             r2_config,
             &temp_dir,
             "nr_r2",
         )
             .await?;
+        nr_parts.push((r2_m8, Some(2u8)));
     }
 
     // Merge results.
@@ -5250,9 +5256,11 @@ async fn diamond_non_host_align(
         .await
         .map_err(|e| PipelineError::IOError(e.to_string()))?;
 
-    let mut f1 = TokioFile::open(&r1_m8).await?;
-
-    tokio::io::copy(&mut f1, &mut merged).await?;
+    for (part, mate) in nr_parts {
+        crate::utils::align::append_nr_m8_with_source_mate(
+            &part, &mut merged, mate,
+        ).await?;
+    }
 
     merged.flush().await?;
 

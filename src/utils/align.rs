@@ -843,3 +843,97 @@ pub async fn run_diamond_single_file(
 
 
 
+
+
+/// Preserve known source-mate provenance before NR hit calling. This changes
+/// only M8 column 1; it never changes alignment inputs or scores.
+fn nr_query_with_source_mate(query: &str, mate: Option<u8>) -> Result<String> {
+    anyhow::ensure!(!query.is_empty(), "Empty NR query ID");
+    let Some(mate) = mate else { return Ok(query.to_owned()); };
+    anyhow::ensure!(mate == 1 || mate == 2, "Invalid NR source mate: {}", mate);
+    let expected = format!("/{}", mate);
+    if query.ends_with("/1") || query.ends_with("/2") {
+        anyhow::ensure!(query.ends_with(&expected),
+            "NR query {} contradicts source mate {}", query, mate);
+        let base = &query[..query.len()-2];
+        anyhow::ensure!(!base.is_empty() && !base.ends_with("/1") && !base.ends_with("/2"),
+            "Ambiguous nested mate suffix in NR query {}", query);
+        return Ok(query.to_owned());
+    }
+    Ok(format!("{}{}", query, expected))
+}
+
+/// Append one source M8 to a merged output with explicit source provenance.
+/// None means single-end: preserve the original query identity exactly.
+/// An error is fatal; callers must not publish or consume partial output.
+pub async fn append_nr_m8_with_source_mate(
+    input: &std::path::Path,
+    output: &mut tokio::fs::File,
+    mate: Option<u8>,
+) -> Result<()> {
+    let file = tokio::fs::File::open(input).await?;
+    let mut reader = TokioBufReader::new(file);
+    let mut writer = BufWriter::new(output);
+    let mut line = String::new();
+    let mut line_number = 0u64;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 { break; }
+        line_number += 1;
+        let row = line.trim_end_matches(&['\r', '\n'][..]);
+        if row.is_empty() || row.starts_with('#') { continue; }
+        anyhow::ensure!(row.split('\t').count() == 12,
+            "Invalid NR M8 at {}:{}: expected 12 columns", input.display(), line_number);
+        let (query, rest) = row.split_once('\t').ok_or_else(|| anyhow!("Missing M8 columns"))?;
+        let query = nr_query_with_source_mate(query, mate)
+            .with_context(|| format!("{}:{}", input.display(), line_number))?;
+        writer.write_all(query.as_bytes()).await?;
+        writer.write_all(b"\t").await?;
+        writer.write_all(rest.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod nr_source_mate_tests {
+    use super::*;
+    #[test]
+    fn source_identity_is_explicit_and_not_doubled() {
+        assert_eq!(nr_query_with_source_mate("read",Some(1)).unwrap(),"read/1");
+        assert_eq!(nr_query_with_source_mate("read",Some(2)).unwrap(),"read/2");
+        assert_eq!(nr_query_with_source_mate("read/1",Some(1)).unwrap(),"read/1");
+        assert_eq!(nr_query_with_source_mate("read/2",None).unwrap(),"read/2");
+        assert!(nr_query_with_source_mate("read/2",Some(1)).is_err());
+        assert!(nr_query_with_source_mate("read/1/1",Some(1)).is_err());
+        assert!(nr_query_with_source_mate("",Some(1)).is_err());
+    }
+    #[tokio::test]
+    async fn both_mates_survive_merge_and_metrics_are_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let r1=dir.path().join("r1.m8"); let r2=dir.path().join("r2.m8");
+        let tail="ACC\t99\t30\t0\t0\t1\t30\t1\t30\t1e-9\t50";
+        tokio::fs::write(&r1,format!("read\t{}\n",tail)).await?;
+        tokio::fs::write(&r2,format!("read\t{}\n",tail)).await?;
+        let merged=dir.path().join("merged.m8");
+        let mut output=tokio::fs::File::create(&merged).await?;
+        append_nr_m8_with_source_mate(&r1,&mut output,Some(1)).await?;
+        append_nr_m8_with_source_mate(&r2,&mut output,Some(2)).await?;
+        drop(output);
+        assert_eq!(tokio::fs::read_to_string(&merged).await?,
+            format!("read/1\t{}\nread/2\t{}\n",tail,tail));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn malformed_rows_fail_and_empty_mate_is_valid() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let input=dir.path().join("in.m8");
+        let mut output=tokio::fs::File::create(dir.path().join("out.m8")).await?;
+        tokio::fs::write(&input,b"").await?;
+        append_nr_m8_with_source_mate(&input,&mut output,Some(2)).await?;
+        tokio::fs::write(&input,b"read\tACC\n").await?;
+        assert!(append_nr_m8_with_source_mate(&input,&mut output,Some(1)).await.is_err());
+        Ok(())
+    }
+}

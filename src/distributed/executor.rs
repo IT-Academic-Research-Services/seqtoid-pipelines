@@ -1181,7 +1181,7 @@ impl WorkerExecutor {
         )
             .await?;
 
-        output_parts.push(r1_out);
+        output_parts.push((r1_out, work_unit.paired_end.then_some(1u8)));
 
         // ------------------------------------------------------------
         // R2
@@ -1228,7 +1228,7 @@ impl WorkerExecutor {
             )
                 .await?;
 
-            output_parts.push(r2_out);
+            output_parts.push((r2_out, Some(2u8)));
         }
 
         // ------------------------------------------------------------
@@ -1245,16 +1245,10 @@ impl WorkerExecutor {
                     "failed to create merged Diamond m8",
                 )?;
 
-        for part in output_parts {
-            let mut input =
-                fs::File::open(&part)
-                    .await?;
-
-            tokio::io::copy(
-                &mut input,
-                &mut merged,
-            )
-                .await?;
+        for (part, mate) in output_parts {
+            crate::utils::align::append_nr_m8_with_source_mate(
+                &part, &mut merged, mate,
+            ).await?;
         }
 
         drop(merged);
