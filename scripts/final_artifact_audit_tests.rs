@@ -74,6 +74,8 @@ async fn integration_taxid_fasta_sorted_locators() -> Result<()> {
             assert_eq!(paths.len(),13);
             for path in &paths {assert!(path.is_file(),"Missing artifact {}",path.display());}
             let prefix=if refined {"refined_"} else {""};
+            // Build combined oracle from FASTA bytes, not component JSON.
+            let mut expected_combined_locations = Vec::new();
             for level in ["species","genus","family"] {
                 for source in ["nt","nr"] {
                     let suffix=if level=="species" {source.to_string()} else {format!("{}_{}",level,source)};
@@ -99,6 +101,14 @@ async fn integration_taxid_fasta_sorted_locators() -> Result<()> {
                     }
                     assert_eq!(pos,bytes.len() as u64);
                     assert_eq!(observed,mapped,"Sorted artifact lost/changed records");
+                    for (&taxid, &(first_byte, last_byte)) in &ranges {
+                        expected_combined_locations.push(serde_json::json!({
+                            "taxid": taxid,
+                            "first_byte": first_byte,
+                            "last_byte": last_byte,
+                            "hit_type": source.to_uppercase(),
+                        }));
+                    }
                     let loc:Vec<serde_json::Value>=serde_json::from_slice(&tokio::fs::read(
                         dir.path().join(format!("{}taxid_locations_{}.json",prefix,suffix))).await?)?;
                     assert_eq!(loc.len(),ranges.len());
@@ -115,12 +125,45 @@ async fn integration_taxid_fasta_sorted_locators() -> Result<()> {
                     }
                 }
             }
-            // Shape/semantic merging is a separate taxonomy utility contract.
-            // Require combined JSON to exist and parse, but do not certify its
-            // semantics without an independent oracle for that schema.
-            let _:serde_json::Value=serde_json::from_slice(&tokio::fs::read(
-                dir.path().join(format!("{}taxid_locations_combined.json",prefix))).await?)?;
+            // Contract: concatenate species NT/NR, genus NT/NR, family
+            // NT/NR ranges, retaining each component's local byte offsets.
+            // No rank field exists: consumers must know the rank/source context.
+            // Equality is ordered and multiplicity-preserving, not set equality.
+            let combined_locations: Vec<serde_json::Value> = serde_json::from_slice(
+                &tokio::fs::read(dir.path().join(format!(
+                    "{}taxid_locations_combined.json", prefix
+                ))).await?
+            )?;
+            assert_eq!(combined_locations, expected_combined_locations,
+                "Combined locator must preserve all six component ranges, order, and local offsets");
+            let combined_path = dir.path().join(format!("{}taxid_locations_combined.json", prefix));
+            assert_eq!(paths.last(), Some(&combined_path));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn integration_combined_locator_preserves_duplicates_and_empty_inputs() -> Result<()> {
+    use crate::utils::taxonomy::combine_taxon_loc_json;
+    let dir = tempfile::tempdir()?;
+    let row = serde_json::json!({"taxid": 42, "first_byte": 0, "last_byte": 17, "hit_type": "NT"});
+    let other = serde_json::json!({"taxid": 42, "first_byte": 0, "last_byte": 9, "hit_type": "NR"});
+    let inputs = [vec![row.clone()], vec![], vec![row.clone(), other.clone()]];
+    let mut paths = Vec::new();
+    for (i, rows) in inputs.iter().enumerate() {
+        let path = dir.path().join(format!("{}.json", i));
+        std::fs::write(&path, serde_json::to_vec(rows)?)?;
+        paths.push(path);
+    }
+    let output = dir.path().join("combined.json");
+    combine_taxon_loc_json(paths.clone(), output.clone())?;
+    let actual: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&output)?)?;
+    assert_eq!(actual, vec![row.clone(), row, other], "Never deduplicate across ranks or rebase offsets");
+    combine_taxon_loc_json(Vec::new(), output.clone())?;
+    let actual: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&output)?)?;
+    assert!(actual.is_empty());
+    std::fs::write(&paths[0], b"not JSON")?;
+    assert!(combine_taxon_loc_json(paths, output).is_err());
     Ok(())
 }
