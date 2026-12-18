@@ -13567,6 +13567,7 @@ mod initial_mate_nt_join_tests {
 
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/short_read_refinement_audit_tests.rs"));
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/merged_nt_nr_audit_tests.rs"));
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/final_artifact_audit_tests.rs"));
 
 }
 
