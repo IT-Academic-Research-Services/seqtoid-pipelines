@@ -16,6 +16,10 @@ async fn integration_taxid_fasta_sorted_locators() -> Result<()> {
     };
     for reverse in [false,true] {
         let config=create_test_run_config();
+        let artifact_dir=tempfile::tempdir()?;
+        let mut artifact_tasks=Vec::new();
+        let mut artifact_done=Vec::new();
+        let mut raw_expected=Vec::new();
         let (tx,rx)=mpsc::channel(8);
         let mut expected=BTreeMap::new();
         let mut nt=AHashMap::new();let mut nr=AHashMap::new();let mut lineage=AHashMap::new();
@@ -27,6 +31,7 @@ async fn integration_taxid_fasta_sorted_locators() -> Result<()> {
             let header=format!("family_nr:{}:family_nt:{}:genus_nr:{}:genus_nt:{}:species_nr:{}:species_nt:{}:{}",
                 t[2],n[2],t[1],n[1],t[0],n[0],annotated);
             expected.insert(header,seq.to_string());
+            raw_expected.extend_from_slice(format!(">{}\n{}\n",annotated,seq).as_bytes());
             tx.send(InitialAnnotatedRecord{record:fasta(annotated,seq),
                 nt_read_id:id.into(),nr_read_id:id.into()}).await?;
         }
@@ -37,8 +42,46 @@ async fn integration_taxid_fasta_sorted_locators() -> Result<()> {
         drop(ut);
         let (ntt,ntr)=mpsc::channel(1);let (nrt,nrr)=mpsc::channel(1);
         ntt.send(Arc::new(nt)).await?;nrt.send(Arc::new(nr)).await?;drop(ntt);drop(nrt);
-        let (mut mapped,mut combined,task)=generate_initial_taxid_fasta(
-            config.clone(),ReceiverStream::new(rx),ReceiverStream::new(ur),ntr,nrr,Arc::new(lineage)).await?;
+        // Same component graph as refined production: identity envelope
+        // fanout -> projection/file and taxid engine; unidentified fanout
+        // -> raw file and taxid engine. This does not invoke run() itself.
+        let (branches,done)=crate::utils::streams::fanout_to_channels(
+            ReceiverStream::new(rx),2,"audit_raw_mapped",&config,StreamDataType::JustBytes).await?;
+        artifact_done.push(done);
+        let mut branches=branches.into_iter();
+        let taxid_input=branches.next().unwrap();
+        let (file_input,projection)=initial_records_to_fasta(branches.next().unwrap(),1);
+        artifact_tasks.push(projection);
+        artifact_tasks.push(crate::utils::fastx::write_fasta_stream_to_file(
+            ReceiverStream::new(file_input),artifact_dir.path().join("refined_annotated_merged.fa"),
+            config.clone(),StreamDataType::JustBytes,"audit_raw_mapped"));
+        let (branches,done)=crate::utils::streams::fanout_to_channels(
+            ReceiverStream::new(ur),2,"audit_raw_unidentified",&config,StreamDataType::JustBytes).await?;
+        artifact_done.push(done);
+        let mut branches=branches.into_iter();
+        let unidentified_input=branches.next().unwrap();
+        artifact_tasks.push(crate::utils::fastx::write_fasta_stream_to_file(
+            ReceiverStream::new(branches.next().unwrap()),artifact_dir.path().join("refined_unidentified.fa"),
+            config.clone(),StreamDataType::JustBytes,"audit_raw_unidentified"));
+        let (mapped,combined,task)=generate_initial_taxid_fasta(
+            config.clone(),ReceiverStream::new(taxid_input),ReceiverStream::new(unidentified_input),
+            ntr,nrr,Arc::new(lineage)).await?;
+        let (branches,done)=crate::utils::streams::fanout_to_channels(
+            ReceiverStream::new(mapped),2,"audit_taxid_mapped",&config,StreamDataType::JustBytes).await?;
+        artifact_done.push(done);
+        let mut branches=branches.into_iter();
+        let mapped=branches.next().unwrap();
+        artifact_tasks.push(crate::utils::fastx::write_fasta_stream_to_file(
+            ReceiverStream::new(branches.next().unwrap()),artifact_dir.path().join("refined_taxid_annot_mapped_only.fasta"),
+            config.clone(),StreamDataType::JustBytes,"audit_taxid_mapped"));
+        let (branches,done)=crate::utils::streams::fanout_to_channels(
+            ReceiverStream::new(combined),2,"audit_taxid_combined",&config,StreamDataType::JustBytes).await?;
+        artifact_done.push(done);
+        let mut branches=branches.into_iter();
+        let combined=branches.next().unwrap();
+        artifact_tasks.push(crate::utils::fastx::write_fasta_stream_to_file(
+            ReceiverStream::new(branches.next().unwrap()),artifact_dir.path().join("refined_taxid_annot.fasta"),
+            config.clone(),StreamDataType::JustBytes,"audit_taxid_combined"));
         // Drain both outputs concurrently: production may use bounded channels.
         let drain=|mut rx:mpsc::Receiver<ParseOutput>|tokio::spawn(async move {
             let mut rows=BTreeMap::new();
@@ -59,6 +102,32 @@ async fn integration_taxid_fasta_sorted_locators() -> Result<()> {
                 "family_nr:-300:family_nt:-300:genus_nr:-200:genus_nt:-200:species_nr:-100:species_nt:-100:NR::NT::{}",id),seq.into());
         }
         assert_eq!(combined,expected_combined,"unidentified preservation/conformance");
+        for task in artifact_tasks {task.await??;}
+        for done in artifact_done {done.await??;}
+        assert_eq!(tokio::fs::read(artifact_dir.path().join("refined_annotated_merged.fa")).await?,
+            raw_expected,"Raw mapped file must preserve order, headers and sequence bytes");
+        assert_eq!(tokio::fs::read(artifact_dir.path().join("refined_unidentified.fa")).await?,
+            b">NR::NT::u/1\nNAC\n>NR::NT::u/2\nNN\n",
+            "Unidentified mates must not be lost or sent to mapped output");
+        // Independent strict two-line FASTA reader, preserving multiplicity
+        // by rejecting duplicates before comparing exact header/sequence maps.
+        for (filename,wanted) in [
+            ("refined_taxid_annot_mapped_only.fasta",&expected),
+            ("refined_taxid_annot.fasta",&expected_combined),
+        ] {
+            let bytes=tokio::fs::read(artifact_dir.path().join(filename)).await?;
+            let text=std::str::from_utf8(&bytes)?;
+            assert!(text.ends_with('\n'));
+            let lines:Vec<_>=text.lines().collect();
+            assert_eq!(lines.len(),wanted.len()*2,"{}",filename);
+            let mut observed=BTreeMap::new();
+            for pair in lines.chunks_exact(2) {
+                let header=pair[0].strip_prefix('>').expect("Durable FASTA header");
+                assert!(observed.insert(header.to_string(),pair[1].to_string()).is_none(),
+                    "Duplicate durable record in {}",filename);
+            }
+            assert_eq!(&observed,wanted,"Durable artifact {}",filename);
+        }
         // Production locator input is mapped-only, not the combined stream.
         for refined in [false,true] {
             let dir=tempfile::tempdir()?;
