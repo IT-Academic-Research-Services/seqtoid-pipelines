@@ -937,3 +937,93 @@ mod nr_source_mate_tests {
         Ok(())
     }
 }
+
+/// MMseqs-only query preparation. Mate identity must exist before createdb:
+/// convertalis cannot recover source-file provenance from duplicate headers.
+/// The shared byte-concatenation helper and DIAMOND path are unchanged.
+pub async fn write_mmseqs_query_fastq(
+    r1: std::path::PathBuf,
+    r2: Option<std::path::PathBuf>,
+    output: &std::path::PathBuf,
+) -> Result<(), crate::config::defs::PipelineError> {
+    let output = output.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::Write;
+        let paired = r2.is_some();
+        // Validate pair membership without retaining a read-ID map in RAM.
+        if let Some(ref r2) = r2 {
+            let mut left = needletail::parse_fastx_file(&r1)?;
+            let mut right = needletail::parse_fastx_file(r2)?;
+            loop {
+                match (left.next(), right.next()) {
+                    (None, None) => break,
+                    (Some(a), Some(b)) => {
+                        let a = a?;
+                        let b = b?;
+                        let a = std::str::from_utf8(a.id())?.split_whitespace().next()
+                            .ok_or_else(|| anyhow::anyhow!("Empty MMseqs R1 ID"))?;
+                        let b = std::str::from_utf8(b.id())?.split_whitespace().next()
+                            .ok_or_else(|| anyhow::anyhow!("Empty MMseqs R2 ID"))?;
+                        let a = nr_query_with_source_mate(a, Some(1))?;
+                        let b = nr_query_with_source_mate(b, Some(2))?;
+                        anyhow::ensure!(a[..a.len()-2] == b[..b.len()-2],
+                            "MMseqs pair ID mismatch: {} vs {}", a, b);
+                    }
+                    _ => anyhow::bail!("MMseqs paired FASTQ lengths differ"),
+                }
+            }
+        }
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&output)?);
+        let mut sources = vec![(r1, paired.then_some(1))];
+        if let Some(r2) = r2 { sources.push((r2, Some(2))); }
+        // Keep the previous R1-then-R2 order. Only header identity changes;
+        // sequence and quality bytes are retained, never concatenated together.
+        for (path, mate) in sources {
+            let mut reader = needletail::parse_fastx_file(&path)?;
+            while let Some(record) = reader.next() {
+                let record = record?;
+                let qual = record.qual().ok_or_else(|| anyhow::anyhow!("MMseqs query must be FASTQ"))?;
+                let seq = record.seq();
+                anyhow::ensure!(seq.len() == qual.len(), "MMseqs sequence/quality length mismatch");
+                let header = std::str::from_utf8(record.id())?;
+                let end = header.find(char::is_whitespace).unwrap_or(header.len());
+                let query = nr_query_with_source_mate(&header[..end], mate)?;
+                writeln!(writer, "@{}{}", query, &header[end..])?;
+                writer.write_all(&seq)?;
+                writer.write_all(b"\n+\n")?;
+                writer.write_all(qual)?;
+                writer.write_all(b"\n")?;
+            }
+        }
+        writer.flush()?;
+        Ok(())
+    }).await
+        .map_err(|e| crate::config::defs::PipelineError::Other(anyhow::anyhow!("MMseqs query preparation task: {}", e)))?
+        .map_err(crate::config::defs::PipelineError::Other)
+}
+
+#[cfg(test)]
+mod mmseqs_query_provenance_tests {
+    use super::*;
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mmseqs_external_audit_tests.rs"));
+    #[tokio::test]
+    async fn paired_headers_preserve_source_and_sequence_quality() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let a = d.path().join("r1.fastq");
+        let b = d.path().join("r2.fastq");
+        let o = d.path().join("query.fastq");
+        std::fs::write(&a, b"@x desc\nACG\n+\n!IJ\n@y/1\nTT\n+\nHH\n")?;
+        std::fs::write(&b, b"@x desc\nTGC\n+\nJ!I\n@y/2\nAA\n+\nII\n")?;
+        write_mmseqs_query_fastq(a.clone(), Some(b.clone()), &o).await?;
+        assert_eq!(std::fs::read(&o)?, b"@x/1 desc\nACG\n+\n!IJ\n@y/1\nTT\n+\nHH\n@x/2 desc\nTGC\n+\nJ!I\n@y/2\nAA\n+\nII\n");
+        write_mmseqs_query_fastq(a.clone(), None, &o).await?;
+        assert_eq!(std::fs::read(&o)?, std::fs::read(&a)?);
+        std::fs::write(&b, b"@z\nACG\n+\nIII\n")?;
+        assert!(write_mmseqs_query_fastq(a.clone(), Some(b.clone()), &o).await.is_err());
+        std::fs::write(&b, b"@x/1\nACG\n+\nIII\n")?;
+        assert!(write_mmseqs_query_fastq(a.clone(), Some(b.clone()), &o).await.is_err());
+        std::fs::write(&b, b"")?;
+        assert!(write_mmseqs_query_fastq(a, Some(b), &o).await.is_err());
+        Ok(())
+    }
+}

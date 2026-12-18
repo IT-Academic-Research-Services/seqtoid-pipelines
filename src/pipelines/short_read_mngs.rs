@@ -9600,7 +9600,9 @@ async fn mmseqs_non_host_align(
 
     let combined_fastq = temp_dir.path().join("mmseqs_non_host_combined.fastq");
 
-    write_combined_fastq(r1_path, r2_path_opt.clone(), &combined_fastq).await?;
+    crate::utils::align::write_mmseqs_query_fastq(
+        r1_path, r2_path_opt.clone(), &combined_fastq,
+    ).await?;
 
     let merged_m8 = mmseqs_fastq_to_m8_file(
         config.clone(),
