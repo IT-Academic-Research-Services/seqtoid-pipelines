@@ -49,6 +49,20 @@ use crate::utils::streams::{fanout_to_channels, parse_lines, spawn_cmd, ParseOut
 use crate::utils::system::compute_phase_concurrency;
 use crate::utils::taxonomy::validate_taxid_lineage;
 
+/// Resolve duplicate metadata without collapsing mate-specific assignment keys.
+pub(crate) fn short_read_cluster_weight(
+    clusters: &DashMap<String, ClusterInfo>, read_id: &str,
+) -> Result<u64> {
+    if let Some(entry) = clusters.get(read_id) { return Ok(entry.value().size); }
+    let base = read_id.strip_suffix("/1").or_else(|| read_id.strip_suffix("/2"));
+    if let Some(base) = base {
+        anyhow::ensure!(!base.ends_with("/1") && !base.ends_with("/2"),
+            "Nested mate identity in duplicate lookup: {}", read_id);
+        if let Some(entry) = clusters.get(base) { return Ok(entry.value().size); }
+    }
+    Err(anyhow!("Missing duplicate-cluster metadata for read {}", read_id))
+}
+
 /// Represents an entry in the contig summary, grouping metadata and hit stats.
 /// Python / WDL contig summary shape (one object per taxid × level).
 /// Emitted by generate_contig_summary_json; consumed by merge_contigs.
@@ -1716,6 +1730,34 @@ fn parse_read_taxid_from_hitsummary(line: &str) -> Option<(String, i32)> {
 ///
 /// Result<()>: success or error
 pub async fn generate_taxon_count_json_from_m8(
+    m8_stream_rx: ReceiverStream<ParseOutput>,
+    hit_summary_stream_rx: ReceiverStream<ParseOutput>,
+    db_type: &str,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+    should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    output_tx: mpsc::UnboundedSender<ParseOutput>,
+    _concurrency: usize,      // call-site compat; global agg is sequential
+    _batch_size_lines: usize, // call-site compat
+) -> Result<()> {
+    generate_taxon_count_json_from_m8_impl(m8_stream_rx, hit_summary_stream_rx, db_type, lineage_map, should_keep_filter, duplicate_clusters, output_tx, _concurrency, _batch_size_lines, false).await
+}
+
+pub async fn generate_short_read_refined_taxon_counts(
+    m8_stream_rx: ReceiverStream<ParseOutput>,
+    hit_summary_stream_rx: ReceiverStream<ParseOutput>,
+    db_type: &str,
+    lineage_map: Arc<AHashMap<Taxid, Lineage>>,
+    should_keep_filter: Arc<impl Fn(&[i32]) -> bool + Send + Sync + 'static>,
+    duplicate_clusters: Arc<DashMap<String, ClusterInfo>>,
+    output_tx: mpsc::UnboundedSender<ParseOutput>,
+    _concurrency: usize,      // call-site compat; global agg is sequential
+    _batch_size_lines: usize, // call-site compat
+) -> Result<()> {
+    generate_taxon_count_json_from_m8_impl(m8_stream_rx, hit_summary_stream_rx, db_type, lineage_map, should_keep_filter, duplicate_clusters, output_tx, _concurrency, _batch_size_lines, true).await
+}
+
+async fn generate_taxon_count_json_from_m8_impl(
     mut m8_stream_rx: ReceiverStream<ParseOutput>,
     mut hit_summary_stream_rx: ReceiverStream<ParseOutput>,
     db_type: &str,
@@ -1725,6 +1767,7 @@ pub async fn generate_taxon_count_json_from_m8(
     output_tx: mpsc::UnboundedSender<ParseOutput>,
     _concurrency: usize,      // call-site compat; global agg is sequential
     _batch_size_lines: usize, // call-site compat
+    strict_mate_weights: bool,
 ) -> Result<()> {
     // Python: zip HitSummary × m8, assert same read_id, global aggregation tree.
     const MIN_HIT_FIELDS: usize = 7;
@@ -1788,11 +1831,21 @@ pub async fn generate_taxon_count_json_from_m8(
                 let read_id = hit_fields[0];
                 let hit_level: i32 = hit_fields[1].parse().unwrap_or(-1);
                 let hit_taxid: i32 = hit_fields[2].parse().unwrap_or(-1);
-                let hit_source_count_type = hit_fields
-                    .get(7)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
+                let hit_source_count_type = if strict_mate_weights {
+                    // This entry point consumes per-database refined summaries:
+                    // 7 initial fields, or those fields plus 5 contig fields.
+                    // Column 8 in the latter is a contig ID, NOT source metadata.
+                    anyhow::ensure!(count_type_upper == "NT" || count_type_upper == "NR",
+                        "Short-read refined counts require NT or NR, got {}", count_type);
+                    anyhow::ensure!(hit_fields.len() == 7 || hit_fields.len() == 12,
+                        "Invalid per-database refined summary for {}: expected 7 or 12 fields, got {}",
+                        read_id, hit_fields.len());
+                    None
+                } else {
+                    // Preserve the existing generic/merged caller contract.
+                    hit_fields.get(7).map(|s| s.trim())
+                        .filter(|s| !s.is_empty()).map(|s| s.to_string())
+                };
 
                 let m8 = match M8Record::parse_line_nt(m8_line)
                     .or_else(|_| M8Record::parse_line_nr(m8_line))
@@ -1841,10 +1894,13 @@ pub async fn generate_taxon_count_json_from_m8(
                     continue;
                 }
 
-                let cluster_size = duplicate_clusters
-                    .get(read_id)
-                    .map(|e| e.value().size)
-                    .unwrap_or(1);
+                let cluster_size = if strict_mate_weights {
+                    short_read_cluster_weight(
+                        &duplicate_clusters, read_id,
+                    )?
+                } else {
+                    duplicate_clusters.get(read_id).map(|e| e.value().size).unwrap_or(1)
+                };
 
                 // Aggregate up the tree (chomp lowest rank each step)
                 let mut agg_key: Vec<i32> = cleaned.to_vec();
@@ -3705,5 +3761,97 @@ mod initial_base_count_contract {
     #[test]
     fn initial_base_count_empty_output_is_valid() {
         apply_initial_base_count_contract(&mut []);
+    }
+}
+
+#[cfg(test)]
+mod short_read_cluster_weight_tests {
+    use super::*;
+
+    #[test]
+    fn exact_key_precedes_fragment_fallback() -> Result<()> {
+        let clusters = DashMap::new();
+        clusters.insert("read".into(), ClusterInfo { size: 7, members: vec![] });
+        clusters.insert("read/1".into(), ClusterInfo { size: 2, members: vec![] });
+        assert_eq!(short_read_cluster_weight(&clusters, "read")?, 7);
+        assert_eq!(short_read_cluster_weight(&clusters, "read/1")?, 2);
+        assert_eq!(short_read_cluster_weight(&clusters, "read/2")?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_nested_fallback_keys_fail() {
+        let clusters = DashMap::new();
+        clusters.insert("read".into(), ClusterInfo { size: 7, members: vec![] });
+        for id in ["missing", "missing/1", "read/1/1", "read/3"] {
+            assert!(short_read_cluster_weight(&clusters, id).is_err(), "{}", id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod refined_summary_schema_tests {
+    use super::*;
+
+    async fn run_summary(summary: &str, db: &str, refined: bool) -> Result<Vec<serde_json::Value>> {
+        let (mt,mr)=mpsc::channel(1);let (ht,hr)=mpsc::channel(1);
+        mt.send(ParseOutput::Bytes(Bytes::from_static(
+            b"x/1\tACC\t99\t30\t0\t0\t1\t30\t1\t30\t1e-9\t50\n"))).await?;
+        ht.send(ParseOutput::Bytes(Bytes::from(format!("{}\n",summary)))).await?;
+        drop(mt);drop(ht);
+        let clusters=Arc::new(DashMap::new());
+        clusters.insert("x".into(),ClusterInfo{size:7,members:Vec::new()});
+        clusters.insert("x/1".into(),ClusterInfo{size:7,members:Vec::new()});
+        let lineage=Arc::new(AHashMap::from_iter([(11,[11,111,1111])]));
+        let (tx,mut rx)=mpsc::unbounded_channel();
+        let keep=Arc::new(|_:&[i32]|true);
+        if refined {
+            generate_short_read_refined_taxon_counts(ReceiverStream::new(mr),ReceiverStream::new(hr),
+                db,lineage,keep,clusters,tx,1,16).await?;
+        } else {
+            generate_taxon_count_json_from_m8(ReceiverStream::new(mr),ReceiverStream::new(hr),
+                db,lineage,keep,clusters,tx,1,16).await?;
+        }
+        let mut rows=Vec::new();
+        while let Some(item)=rx.recv().await {
+            let ParseOutput::Bytes(bytes)=item else {return Err(anyhow!("Expected count bytes"));};
+            rows.push(serde_json::from_slice(&bytes)?);
+        }
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn refined_contig_columns_never_become_source_metadata() -> Result<()> {
+        for db in ["NT","NR"] {
+            let initial=run_summary("x/1\t1\t11\tACC\t11\t111\t1111",db,true).await?;
+            let refined=run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNODE_1\tCONTIG_ACC\t11\t111\t1111",db,true).await?;
+            assert_eq!(initial.len(),3);assert_eq!(refined.len(),3);
+            for row in &refined {
+                assert!(row.get("source_count_type").map_or(true,|v|v.is_null()));
+                assert_eq!(row["unique_count"],1);assert_eq!(row["nonunique_count"],7);
+                assert_eq!(row["alignment_length"],30.0);
+                let previous=initial.iter().find(|x|x["tax_id"]==row["tax_id"]).unwrap();
+                assert_eq!(previous,row);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merged_nr_source_and_length_conversion_are_preserved() -> Result<()> {
+        let rows=run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNR","MERGED_NT_NR",false).await?;
+        assert_eq!(rows.len(),3);
+        for row in rows {
+            assert_eq!(row["source_count_type"],serde_json::json!(["NR"]));
+            assert_eq!(row["alignment_length"],90.0);
+            assert_eq!(row["unique_count"],1);assert_eq!(row["nonunique_count"],7);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refined_entry_rejects_merged_or_truncated_schema() {
+        assert!(run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNR","NR",true).await.is_err());
+        assert!(run_summary("x/1\t1\t11\tACC\t11\t111\t1111\tNODE_1\tACC","NT",true).await.is_err());
     }
 }

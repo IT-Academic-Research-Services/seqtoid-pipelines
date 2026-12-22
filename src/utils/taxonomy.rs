@@ -981,35 +981,22 @@ pub fn generate_locator_work(
 ///
 /// Result containing the parsed Taxid, or -1 if not found
 pub fn get_taxid(header: &str, field: &str) -> Result<i32> {
-    // Remove leading '>' if present
     let cleaned = header.trim_start_matches('>');
-
-    // Build delimiter exactly like Python: ":field:"
+    // A field may be the first header token or follow a colon. Keep exact
+    // token boundaries: never match "species_nt" inside "not_species_nt".
+    let prefix = format!("{}:", field);
     let delimiter = format!(":{}:", field);
-
-    // Split exactly on that delimiter (like Python split(f":{taxid_field}:"))
-    let parts: Vec<&str> = cleaned.split(&delimiter).collect();
-
-    if parts.len() <= 1 {
-        // Field not found
-        return Ok(-1);
-    }
-
-    // Take the part immediately after the delimiter
-    let after = parts[1];
-
-    // Take until next ':' (like Python parts[1].split(":")[0])
-    let taxid_str = match after.split(':').next() {
-        Some(s) => s.trim(),
-        None => return Ok(-1),
+    let after = if let Some(after) = cleaned.strip_prefix(&prefix) {
+        Some(after)
+    } else {
+        cleaned.split_once(&delimiter).map(|(_, after)| after)
     };
-
-    // Parse (same as Python — fail silently to -1)
+    let Some(after) = after else { return Ok(-1); };
+    let taxid_str = after.split(':').next().unwrap_or("").trim();
     let taxid = taxid_str.parse::<i32>().unwrap_or_else(|e| {
         debug!("Failed to parse taxid '{}': {}", taxid_str, e);
         -1
     });
-
     Ok(taxid)
 }
 
@@ -1420,6 +1407,39 @@ mod filter_zero_taxid_regression {
                 assert!(!filter(&lineage));
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod header_start_taxid_regression {
+    use super::*;
+
+    #[test]
+    fn first_field_and_internal_fields_are_parsed() -> Result<()> {
+        let header = "family_nr:2001:family_nt:1001:genus_nr:201:genus_nt:101:species_nr:21:species_nt:11:NR:A:NT:B:p/1";
+        for prefix in ["", ">"] {
+            let h = format!("{}{}", prefix, header);
+            for (field, expected) in [
+                ("family_nr", 2001), ("family_nt", 1001),
+                ("genus_nr", 201), ("genus_nt", 101),
+                ("species_nr", 21), ("species_nt", 11),
+            ] {
+                assert_eq!(get_taxid(&h, field)?, expected, "{}", field);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn boundaries_negatives_and_existing_failure_policy_are_preserved() -> Result<()> {
+        assert_eq!(get_taxid("family_nr:-300:read", "family_nr")?, -300);
+        assert_eq!(get_taxid("sample:family_nr:42:read", "family_nr")?, 42);
+        assert_eq!(get_taxid("not_family_nr:42:read", "family_nr")?, -1);
+        assert_eq!(get_taxid("family_nr_extra:42:read", "family_nr")?, -1);
+        assert_eq!(get_taxid("family_nr:bad:read", "family_nr")?, -1);
+        assert_eq!(get_taxid("family_nr::read", "family_nr")?, -1);
+        assert_eq!(get_taxid("read", "family_nr")?, -1);
         Ok(())
     }
 }

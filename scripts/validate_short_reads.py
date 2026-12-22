@@ -551,7 +551,7 @@ def file_sha256(path: Path) -> str:
 
 
 def read_count_value(path: Path) -> float:
-    """Read a scalar or a singleton WDL JSON object; never scan key names."""
+    """Read a scalar, singleton JSON count, or explicit subsampled_out contract."""
     with open_text(path) as fh:
         text = fh.read().strip()
     try:
@@ -559,9 +559,13 @@ def read_count_value(path: Path) -> float:
     except json.JSONDecodeError:
         value = text
     if isinstance(value, dict):
-        if len(value) != 1:
-            raise ValueError(f"Expected one count field in {path}, got {len(value)}")
-        value = next(iter(value.values()))
+        if path.name == "subsampled_out.count" and "subsampled_out" in value:
+            # Phase 1 also includes a subsampled flag; it is not a count.
+            value = value["subsampled_out"]
+        else:
+            if len(value) != 1:
+                raise ValueError(f"Expected one count field in {path}, got {len(value)}")
+            value = next(iter(value.values()))
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise ValueError(f"Expected a numeric scalar count in {path}")
     try:

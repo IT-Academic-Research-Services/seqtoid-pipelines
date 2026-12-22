@@ -37,7 +37,7 @@ use crate::utils::command::mmseqs::{
     MmseqsExecutionConfig,
     MmseqsSubcommand, build_mmseqs_cpu_search_config, build_mmseqs_gpu_search_config,
 };
-use crate::utils::fastx::write_combined_fastq;
+use crate::utils::align::write_mmseqs_query_fastq;
 use crate::utils::streams::spawn_external_cmd;
 use crate::utils::work_units::{
     WorkUnit,
@@ -796,8 +796,8 @@ impl WorkerExecutor {
             .await?;
 
         // Work units carry separate R1/R2 chunk paths. Preserve the same
-        // combined-FASTQ boundary used by the existing single-node MMseqs path.
-        write_combined_fastq(
+        // MMseqs query boundary, with explicit mate-specific exported names.
+        write_mmseqs_query_fastq(
             work_unit.r1_path.clone(),
             work_unit.r2_path.clone(),
             &query_fastq,
@@ -1181,7 +1181,7 @@ impl WorkerExecutor {
         )
             .await?;
 
-        output_parts.push(r1_out);
+        output_parts.push((r1_out, work_unit.paired_end.then_some(1u8)));
 
         // ------------------------------------------------------------
         // R2
@@ -1228,7 +1228,7 @@ impl WorkerExecutor {
             )
                 .await?;
 
-            output_parts.push(r2_out);
+            output_parts.push((r2_out, Some(2u8)));
         }
 
         // ------------------------------------------------------------
@@ -1245,16 +1245,10 @@ impl WorkerExecutor {
                     "failed to create merged Diamond m8",
                 )?;
 
-        for part in output_parts {
-            let mut input =
-                fs::File::open(&part)
-                    .await?;
-
-            tokio::io::copy(
-                &mut input,
-                &mut merged,
-            )
-                .await?;
+        for (part, mate) in output_parts {
+            crate::utils::align::append_nr_m8_with_source_mate(
+                &part, &mut merged, mate,
+            ).await?;
         }
 
         drop(merged);

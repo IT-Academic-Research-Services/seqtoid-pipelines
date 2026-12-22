@@ -61,6 +61,7 @@ use crate::utils::align::{
     run_diamond_single_file,
 };
 use crate::utils::blast::{
+    short_read_cluster_weight,
     build_taxon_counts_list, call_hits_m8, compute_merged_taxon_counts,
     generate_taxon_count_json_from_m8, generate_initial_taxon_counts, merge_aggregations,
     process_record_pair, read_id_from_m8_line, shard_for_read_id, sort_m8_by_read_id,
@@ -97,7 +98,7 @@ use crate::utils::file::{
 };
 use crate::utils::paf::paf_to_m8;
 use crate::utils::plotting::plot_insert_sizes;
-use crate::utils::sambam::{compute_insert_size_stats_from_bam, generate_info_from_bam_stream, generate_assembly_coverage};
+use crate::utils::sambam::{compute_insert_size_stats_from_bam, generate_assembly_coverage};
 use crate::utils::streams::deinterleave_fastq_stream_to_fifos;
 use crate::utils::streams::{
     batch_rayon_process, deinterleave_fastq_stream, fanout_to_channels, join_with_error_handling,
@@ -5206,6 +5207,9 @@ async fn diamond_non_host_align(
                 error: e.to_string(),
             })?;
 
+    let paired_nr = r2_path_opt.is_some();
+    let mut nr_parts = Vec::new();
+
     // Run R1.
     let r1_m8 = run_diamond_single_file(
         config.clone(),
@@ -5214,6 +5218,8 @@ async fn diamond_non_host_align(
         "nr_r1",
     )
         .await?;
+
+    nr_parts.push((r1_m8, paired_nr.then_some(1u8)));
 
     // Run R2 (if present), using the same shared Diamond parameter
     // construction and the same machine-local resource values.
@@ -5233,13 +5239,14 @@ async fn diamond_non_host_align(
                     error: e.to_string(),
                 })?;
 
-        let _r2_m8 = run_diamond_single_file(
+        let r2_m8 = run_diamond_single_file(
             config.clone(),
             r2_config,
             &temp_dir,
             "nr_r2",
         )
             .await?;
+        nr_parts.push((r2_m8, Some(2u8)));
     }
 
     // Merge results.
@@ -5250,9 +5257,11 @@ async fn diamond_non_host_align(
         .await
         .map_err(|e| PipelineError::IOError(e.to_string()))?;
 
-    let mut f1 = TokioFile::open(&r1_m8).await?;
-
-    tokio::io::copy(&mut f1, &mut merged).await?;
+    for (part, mate) in nr_parts {
+        crate::utils::align::append_nr_m8_with_source_mate(
+            &part, &mut merged, mate,
+        ).await?;
+    }
 
     merged.flush().await?;
 
@@ -5416,6 +5425,26 @@ fn initial_nt_accession<'a>(
     })
 }
 
+/// NR paired queries are mate-specific after the DIAMOND provenance boundary.
+/// Do not fall back to a fragment key: that would reuse ambiguous legacy evidence.
+/// This is an internal lookup key, not a rewrite of the serialized FASTA header.
+fn initial_nr_read_key(read_id: &str, mate: Option<u8>) -> Result<String> {
+    let Some(mate) = mate else { return Ok(read_id.to_owned()); };
+    anyhow::ensure!(mate == 1 || mate == 2, "Invalid initial NR mate: {}", mate);
+    let suffix = format!("/{}", mate);
+    if read_id.ends_with("/1") || read_id.ends_with("/2") {
+        anyhow::ensure!(read_id.ends_with(&suffix),
+            "Initial NR read {} contradicts mate {}", read_id, mate);
+        let base = &read_id[..read_id.len()-2];
+        anyhow::ensure!(!base.is_empty() && !base.ends_with("/1") && !base.ends_with("/2"),
+            "Ambiguous initial NR read identity: {}", read_id);
+        Ok(read_id.to_owned())
+    } else {
+        anyhow::ensure!(!read_id.is_empty(), "Empty initial NR read identity");
+        Ok(format!("{}{}", read_id, suffix))
+    }
+}
+
 /// Normalize serialized/structured FASTQ through the existing streaming parser.
 /// Pair state lives across channel chunks, never inside a Rayon byte batch.
 /// Explicit projection at the artifact boundary; no internal key is serialized.
@@ -5516,8 +5545,8 @@ async fn generate_initial_annotation_stream_with_identity(
                 let id = record.id();
                 let nt = initial_nt_accession(&nt_map, id, mate)
                     .map(String::as_str).unwrap_or("");
-                // NR remains exact-only, as before.
-                let nr = nr_map.get(id).map(String::as_str).unwrap_or("");
+                let nr_read_id = initial_nr_read_key(id, mate)?;
+                let nr = nr_map.get(&nr_read_id).map(String::as_str).unwrap_or("");
                 let mapped = !nt.is_empty() || !nr.is_empty();
                 let record_out = SequenceRecord::Fasta {
                     id: if mapped { format!("NR:{}:NT:{}:{}", nr, nt, id) } else { id.to_owned() },
@@ -5534,7 +5563,7 @@ async fn generate_initial_annotation_stream_with_identity(
                         id.to_owned()
                     } else { format!("{}/{}", id, mate.unwrap()) };
                     mapped_tx.send(InitialAnnotatedRecord {
-                        record: record_out, nt_read_id, nr_read_id: id.to_owned(),
+                        record: record_out, nt_read_id, nr_read_id,
                     }).await.map_err(|_| anyhow!("Initial annotation: mapped receiver dropped"))?;
                 } else {
                     unidentified_tx.send(ParseOutput::Fasta(record_out)).await
@@ -5586,6 +5615,50 @@ async fn generate_initial_annotated_fasta(
     generate_annotated_fasta_impl(
         config, input_stream, duplicate_clusters, nt_map, nr_map, _concurrency, Some(paired),
     ).await
+}
+
+/// Refined short-read records use the same explicit lookup envelope as initial
+/// records. Paired refined maps must already be mate-specific; ambiguous legacy
+/// fragment keys are rejected rather than silently assigned to both mates.
+async fn generate_refined_annotated_fasta_with_identity(
+    config: Arc<RunConfig>, input: ReceiverStream<ParseOutput>,
+    clusters: Arc<DashMap<String, ClusterInfo>>,
+    nt: AHashMap<String,String>, nr: AHashMap<String,String>, paired: bool,
+) -> Result<(
+    mpsc::Receiver<InitialAnnotatedRecord>, mpsc::Receiver<ParseOutput>,
+    mpsc::Receiver<ParseOutput>, Vec<JoinHandle<Result<()>>>,
+    Vec<oneshot::Receiver<Result<()>>>,
+)> {
+    if paired {
+        for key in nt.keys().chain(nr.keys()) {
+            anyhow::ensure!(key.ends_with("/1") || key.ends_with("/2"),
+                "Refined paired hit lacks mate provenance: {}", key);
+            let mate=if key.ends_with("/1") {1} else {2};
+            initial_nr_read_key(key,Some(mate))?;
+        }
+    }
+    let (mapped,unidentified,mut tasks,done)=generate_initial_annotation_stream_with_identity(
+        config.clone(),input,nt,nr,paired).await?;
+    let cap=(config.base_buffer_size/4).max(10_000);
+    let (expanded_tx,expanded_rx)=mpsc::channel(cap);
+    let (unique_tx,unique_rx)=mpsc::channel(cap);
+    tasks.push(tokio::spawn(async move {
+        let mut unidentified=ReceiverStream::new(unidentified);
+        while let Some(item)=unidentified.next().await {
+            let ParseOutput::Fasta(record)=item else {
+                return Err(anyhow!("Refined unidentified stream contains non-FASTA"));
+            };
+            let weight=short_read_cluster_weight(&clusters,record.id())?;
+            unique_tx.send(ParseOutput::Fasta(record.clone())).await
+                .map_err(|_| anyhow!("Refined unique unidentified receiver dropped"))?;
+            for _ in 0..weight {
+                expanded_tx.send(ParseOutput::Fasta(record.clone())).await
+                    .map_err(|_| anyhow!("Refined unidentified receiver dropped"))?;
+            }
+        }
+        Ok(())
+    }));
+    Ok((mapped,expanded_rx,unique_rx,tasks,done))
 }
 
 /// Production initial path: identity remains attached through mapped fanout.
@@ -5773,6 +5846,18 @@ async fn write_dummy_assembly_files(assembly_dir: &PathBuf) -> Result<(), anyhow
     Ok(())
 }
 
+// Valid header-only BGZF BAM with zero references, followed by the BGZF EOF block.
+const EMPTY_ASSEMBLY_BAM: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00,
+    0x42, 0x43, 0x02, 0x00, 0x3d, 0x00, 0x73, 0x72, 0xf4, 0x65, 0x14, 0x67,
+    0x60, 0x60, 0x70, 0xf0, 0x70, 0xe1, 0x0c, 0xf3, 0xb3, 0x32, 0xd4, 0x33,
+    0xe3, 0x0c, 0xf6, 0xb7, 0x2a, 0xcd, 0x2b, 0xce, 0x2f, 0x2a, 0x49, 0x4d,
+    0xe1, 0x02, 0xca, 0x30, 0x00, 0x00, 0xa4, 0x87, 0x03, 0x49, 0x23, 0x00,
+    0x00, 0x00, 0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+    0x06, 0x00, 0x42, 0x43, 0x02, 0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Runs SPAdes assembly and generates read-to-contig mapping.
 ///
 /// This intentionally matches the failure semantics of the original Python
@@ -5850,7 +5935,6 @@ async fn process_assembly(
     let contigs_path = temp_dir.path().join("contigs.fasta");
     let contigs_all_path = temp_dir.path().join("contigs_all.fasta");
     let scaffolds_path = temp_dir.path().join("scaffolds.fasta");
-    let bam_path = temp_dir.path().join("read-contig.bam");
     let stats_json_path = temp_dir.path().join("contig_stats.json");
 
     // ---------------------------------------------------------------------
@@ -5887,7 +5971,6 @@ async fn process_assembly(
             );
 
             let failed_marker = b";ASSEMBLY FAILED\n";
-            let no_info = b"@NO INFO\n";
             let empty_json = b"{}";
 
             tokio::fs::write(&final_contigs_path, failed_marker)
@@ -5917,7 +6000,7 @@ async fn process_assembly(
                     ))
                 })?;
 
-            tokio::fs::write(&final_bam_path, no_info)
+            tokio::fs::write(&final_bam_path, EMPTY_ASSEMBLY_BAM)
                 .await
                 .map_err(|e| {
                     PipelineError::Other(anyhow!(
@@ -6433,7 +6516,7 @@ async fn process_assembly(
     };
 
     // =====================================================================
-    // Fan out Bowtie2 BAM stream into three independent branches:
+    // Fan out Bowtie2 SAM stream into three independent branches:
     //
     // 1. durable BAM output: ordering is irrelevant
     // 2. name-sorted BAM: used for read-to-contig statistics
@@ -6443,11 +6526,11 @@ async fn process_assembly(
     // concurrently. Neither sort waits for the other.
     // =====================================================================
 
-    let (assembly_bam_streams, assembly_bam_fanout_done) =
+    let (assembly_sam_streams, assembly_sam_fanout_done) =
         match fanout_to_channels(
             ReceiverStream::new(bt2_out_stream),
             3,
-            "process_assembly_bam",
+            "process_assembly_sam",
             &config,
             StreamDataType::JustBytes,
         )
@@ -6456,15 +6539,15 @@ async fn process_assembly(
             Ok(v) => v,
             Err(e) => {
                 return_assembly_failure!(format!(
-                    "failed splitting assembly BAM stream: {}",
+                    "failed splitting assembly SAM stream: {}",
                     e
                 ));
             }
         };
 
-    cleanup_receivers.push(assembly_bam_fanout_done);
+    cleanup_receivers.push(assembly_sam_fanout_done);
 
-    let mut assembly_bam_streams = assembly_bam_streams.into_iter();
+    let mut assembly_sam_streams = assembly_sam_streams.into_iter();
 
     // ---------------------------------------------------------------------
     // Branch 1: durable BAM output.
@@ -6473,35 +6556,29 @@ async fn process_assembly(
     // downstream computation depends on its record ordering.
     // ---------------------------------------------------------------------
 
-    let bam_for_file = match assembly_bam_streams.next() {
-        Some(rx) => ReceiverStream::new(rx),
+    let sam_for_file = match assembly_sam_streams.next() {
+        Some(rx) => rx,
         None => {
-            return_assembly_failure!(
-                "assembly BAM file branch was not created".to_string()
-            );
+            return_assembly_failure!("assembly alignment file branch was not created".to_string());
         }
     };
 
-    let write_bam_task = match write_byte_stream_to_file(
-        &final_bam_path,
-        bam_for_file,
-        config.clone(),
-        StreamDataType::JustBytes,
-        "process_assembly",
-        false,
-    )
-        .await
-    {
-        Ok(task) => task,
-        Err(e) => {
-            return_assembly_failure!(format!(
-                "failed starting assembly BAM writer: {}",
-                e
-            ));
-        }
-    };
-
-    cleanup_tasks.push(write_bam_task);
+    // Bowtie2 emits SAM. Convert only this terminal artifact branch; the
+    // independent statistics and coverage sorts remain unchanged. samtools
+    // writes directly to disk, so no stdout reader or intermediate SAM is needed.
+    let durable_config = SamtoolsConfig::new(SamtoolsSubcommand::View)
+        .flag("-b")
+        .option("-o", final_bam_path.to_string_lossy().to_string())
+        .positional("-");
+    let durable_args = generate_cli(SAMTOOLS_TAG, &config, Some(&durable_config))?;
+    let (_durable_child, durable_input_task, durable_stderr_task) = stream_to_cmd(
+        config.clone(), sam_for_file, SAMTOOLS_TAG, durable_args,
+        StreamDataType::JustBytes, config.args.verbose, None,
+    ).await.map_err(PipelineError::Other)?;
+    // stream_to_cmd closes stdin and checks the child's exit status. Keep
+    // both handles in normal cleanup so encoding failures cannot be ignored.
+    cleanup_tasks.push(durable_input_task);
+    cleanup_tasks.push(durable_stderr_task);
 
     // ---------------------------------------------------------------------
     // Branch 2: query-name sort for read-to-contig statistics.
@@ -6510,7 +6587,7 @@ async fn process_assembly(
     // and the legacy Python generate_info_from_sam() input ordering.
     // ---------------------------------------------------------------------
 
-    let bam_for_name_sort = match assembly_bam_streams.next() {
+    let bam_for_name_sort = match assembly_sam_streams.next() {
         Some(rx) => rx,
         None => {
             return_assembly_failure!(
@@ -6608,7 +6685,7 @@ async fn process_assembly(
     // parallel.
     // ---------------------------------------------------------------------
 
-    let bam_for_coordinate_sort = match assembly_bam_streams.next() {
+    let bam_for_coordinate_sort = match assembly_sam_streams.next() {
         Some(rx) => rx,
         None => {
             return_assembly_failure!(
@@ -6774,7 +6851,7 @@ async fn process_assembly(
             contigs_fasta: contigs_path,
             contigs_all_fasta: contigs_all_path,
             scaffolds_fasta: scaffolds_path,
-            bam_path,
+            bam_path: final_bam_path,
             contig_stats_json: stats_json_path,
             contig_stats: Arc::new(contig_stats),
             read2contig: Arc::new(read2contig),
@@ -6788,110 +6865,87 @@ async fn process_assembly(
 }
 
 
-/// Short-read-specific wrapper around the generic BAM read-to-contig
-/// bookkeeping.
-///
-/// The generic function performs the common work:
-///   * global first-seen read-ID deduplication
-///   * read_id -> contig mapping
-///   * unique read counts per contig
-///   * unweighted contig statistics
-///   * minimum-contig-size filtering
-///
-/// Short reads additionally weight each representative read by the size of
-/// its duplicate cluster, reproducing the legacy
-/// `generate_info_from_sam(..., duplicate_cluster_sizes_path=...)` behavior.
+/// Only primary records define read assignments. Mate-unmapped and proper-pair
+/// bits do not decide whether THIS read is mapped; SAM bit 0x4 does.
+fn short_read_primary_identity(name: &str, flags: u16) -> Result<Option<String>> {
+    if flags & (0x100 | 0x800) != 0 { return Ok(None); }
+    anyhow::ensure!(!name.is_empty() && name != "*", "Missing assembly read name");
+    if flags & 0x1 == 0 {
+        anyhow::ensure!(flags & (0x40 | 0x80) == 0,
+            "Unpaired assembly record has mate flags: {}", name);
+        return Ok(Some(name.to_owned()));
+    }
+    let mate = match flags & (0x40 | 0x80) {
+        0x40 => 1, 0x80 => 2,
+        _ => return Err(anyhow!("Invalid paired assembly mate flags for {}: {}",name,flags)),
+    };
+    Ok(Some(initial_nr_read_key(name, Some(mate))?))
+}
+
+#[derive(Default)]
+struct ShortReadAssemblyAssignments {
+    seen: HashSet<String>,
+    read2contig: HashMap<String,String>,
+    weighted: HashMap<String,u64>,
+    unique: HashMap<String,usize>,
+}
+impl ShortReadAssemblyAssignments {
+    fn observe(&mut self, name: &str, flags: u16, contig: Option<&str>,
+        clusters: &DashMap<String,ClusterInfo>) -> Result<()> {
+        let Some(key) = short_read_primary_identity(name,flags)? else { return Ok(()); };
+        anyhow::ensure!(self.seen.insert(key.clone()),
+            "Multiple primary assembly records for {}",key);
+        // Unmapped records may carry their mapped mate's RNAME. Never assign it.
+        if flags & 0x4 != 0 { return Ok(()); }
+        let contig = contig.filter(|c| *c != "*")
+            .ok_or_else(|| anyhow!("Mapped assembly record {} has no reference",key))?;
+        let weight=short_read_cluster_weight(clusters,&key)?;
+        self.read2contig.insert(key,contig.to_owned());
+        *self.unique.entry(contig.to_owned()).or_default() += 1;
+        *self.weighted.entry(contig.to_owned()).or_default() += weight;
+        Ok(())
+    }
+    fn finish(mut self, minimum: u64) -> (HashMap<String,String>,HashMap<String,u64>,HashMap<String,usize>) {
+        // Preserve the established contract: threshold filters statistics, not
+        // the assignment map. Downstream refinement can still inspect all maps.
+        self.weighted.retain(|c,_| self.unique[c] as u64 >= minimum);
+        self.unique.retain(|_,n| *n as u64 >= minimum);
+        (self.read2contig,self.weighted,self.unique)
+    }
+}
+
+/// Short-read-only BAM bookkeeping. Shared/long-read helper is unchanged.
+/// Retains paired Bowtie2 alignments and qualities, but counts primary mates
+/// independently and uses fragment metadata only for duplicate weighting.
 pub async fn generate_short_read_info_from_bam_stream(
     rx: mpsc::Receiver<ParseOutput>,
     duplicate_clusters: &Arc<DashMap<String, ClusterInfo>>,
     min_contig_size: u64,
-) -> Result<(
-    HashMap<String, String>, // read2contig
-    HashMap<String, u64>,    // cluster-adjusted contig_stats
-    HashMap<String, usize>,  // contig_unique_counts
-)> {
-    let (
-        read2contig,
-        unweighted_contig_stats,
-        contig_unique_counts,
-    ) = generate_info_from_bam_stream(
-        rx,
-        min_contig_size,
-    )
-        .await?;
-
-    // Start from zero and reconstruct the cluster-weighted contig counts
-    // from the generic read-to-contig mapping.
-    //
-    // Only retained contigs are included. The generic function has already
-    // applied min_contig_size to the unique-read counts.
-    let retained_contigs: HashSet<String> =
-        unweighted_contig_stats.keys().cloned().collect();
-
-    let mut contig_stats: HashMap<String, u64> =
-        unweighted_contig_stats
-            .keys()
-            .map(|contig| (contig.clone(), 0u64))
-            .collect();
-
-    for (read_id, contig_name) in &read2contig {
-        if !retained_contigs.contains(contig_name) {
-            continue;
-        }
-
-        let cluster_size = match duplicate_clusters.get(read_id) {
-            Some(entry) => entry.value().size,
-
-            None => {
-                // Match legacy get_read_cluster_size():
-                // if the exact read ID is absent, strip the final two
-                // characters and try that key. The result must exist, and
-                // the stripped suffix must be /1 or /2.
-                if read_id.len() < 2 {
-                    return Err(anyhow!(
-                        "Read ID not found in duplicate cluster sizes dict: {}",
-                        read_id
-                    ));
-                }
-
-                let suffix = &read_id[read_id.len() - 2..];
-                let prefix = &read_id[..read_id.len() - 2];
-
-                if suffix != "/1" && suffix != "/2" {
-                    return Err(anyhow!(
-                        "Read ID not found in duplicate cluster sizes dict: {}",
-                        read_id
-                    ));
-                }
-
-                duplicate_clusters
-                    .get(prefix)
-                    .map(|entry| entry.value().size)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Read ID not found in duplicate cluster sizes dict: {}",
-                            read_id
-                        )
-                    })?
-            }
+) -> Result<(HashMap<String,String>,HashMap<String,u64>,HashMap<String,usize>)> {
+    let bytes=ReceiverStream::new(rx).map(|item| match item {
+        ParseOutput::Bytes(bytes) => Ok::<_,std::io::Error>(bytes),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            "Assembly BAM stream contains non-byte data")),
+    });
+    let mut reader=BamAsyncReader::new(StreamReader::new(bytes));
+    let header=reader.read_header().await?;
+    let mut record=Record::default();
+    let mut assignments=ShortReadAssemblyAssignments::default();
+    while reader.read_record(&mut record).await? > 0 {
+        let flags=u16::from(record.flags());
+        if flags & (0x100 | 0x800) != 0 { continue; }
+        let name=record.name().ok_or_else(|| anyhow!("Missing assembly BAM QNAME"))?;
+        let name=std::str::from_utf8(name.as_ref())?;
+        let contig=if flags & 0x4 != 0 { None } else {
+            let rid=record.reference_sequence_id()
+                .ok_or_else(|| anyhow!("Mapped assembly record {} has no reference ID",name))??;
+            let (reference,_)=header.reference_sequences().get_index(rid)
+                .ok_or_else(|| anyhow!("Invalid assembly reference ID {}",rid))?;
+            Some(reference.to_string())
         };
-
-        *contig_stats
-            .entry(contig_name.clone())
-            .or_insert(0) += cluster_size;
+        assignments.observe(name,flags,contig.as_deref(),duplicate_clusters)?;
     }
-
-    info!(
-        "generate_short_read_info_from_bam_stream: {} mapped reads, {} retained contigs",
-        read2contig.len(),
-        contig_stats.len()
-    );
-
-    Ok((
-        read2contig,
-        contig_stats,
-        contig_unique_counts,
-    ))
+    Ok(assignments.finish(min_contig_size))
 }
 
 /// Fixes FASTA header by removing leading comma in description if present.
@@ -7243,10 +7297,7 @@ async fn summarize_hits(
                 {
                     tr.fetch_add(1, AtomicOrdering::Relaxed);
 
-                    let cluster_size: u64 = dup_clusters
-                        .get(&read_id)
-                        .map(|e| e.value().size)
-                        .unwrap_or(1);
+                    let cluster_size = short_read_cluster_weight(&dup_clusters, &read_id)?;
 
                     local_read_dict.insert(
                         read_id.clone(),
@@ -7706,10 +7757,7 @@ async fn generate_contig_summary_json(
                 continue;
             }
 
-            let cluster_size = duplicate_clusters
-                .get(read_id.as_str())
-                .map(|e| e.value().size)
-                .unwrap_or(1u64);
+            let cluster_size = short_read_cluster_weight(&duplicate_clusters, read_id)?;
 
             let sp = species_summary
                 .entry(species_taxid)
@@ -8807,7 +8855,7 @@ async fn blast_contigs(
 
     let counts_handle = tokio::spawn({
         let t0 = Instant::now();
-        let fut = generate_taxon_count_json_from_m8(
+        let fut = crate::utils::blast::generate_short_read_refined_taxon_counts(
             ReceiverStream::new(refined_m8_for_counts_rx),
             ReceiverStream::new(refined_hit_for_counts_rx),
             db_type,
@@ -9552,7 +9600,9 @@ async fn mmseqs_non_host_align(
 
     let combined_fastq = temp_dir.path().join("mmseqs_non_host_combined.fastq");
 
-    write_combined_fastq(r1_path, r2_path_opt.clone(), &combined_fastq).await?;
+    crate::utils::align::write_mmseqs_query_fastq(
+        r1_path, r2_path_opt.clone(), &combined_fastq,
+    ).await?;
 
     let merged_m8 = mmseqs_fastq_to_m8_file(
         config.clone(),
@@ -12034,22 +12084,18 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         .await
         .map_err(|e| PipelineError::Other(anyhow!("Failed to create assembly dir: {}", e)))?;
 
-    // Non-host READS (WDL host_filter), not contigs
-    let nonhost_path = out_dir.join("nonhost_R1.fastq");
-    let nonhost_file = tokio::fs::File::open(&nonhost_path)
-        .await
-        .map_err(|e| {
-            PipelineError::Other(anyhow!("Failed to open nonhost_R1.fastq: {}", e))
-        })?;
-
-    let nonhost_rx = parse_bytes::<TokioFile>(nonhost_file, &config, StreamDataType::JustBytes)
-        .await
-        .map_err(|e| PipelineError::Other(anyhow!("parse_bytes nonhost failed: {}", e)))?;
-
-    let nonhost_stream = ReceiverStream::new(nonhost_rx);
-
-    let annot_concurrency =
-        compute_phase_concurrency(&config, "refined_annotate", 0.4, 4.0, 128, 8);
+    // Read both mates as complete FASTQ records, preserving original IDs and qualities.
+    let (nonhost_rx, refined_read_stats_task) = read_fastq(
+        non_host_r1_path.clone(), non_host_r2_path_opt.clone(),
+        PairingMode::Strict, None, u64::MAX, None, None,
+        "refined annotation - read nonhost mates", &config,
+    ).map_err(PipelineError::Other)?;
+    cleanup_tasks.push(tokio::spawn(async move {
+        refined_read_stats_task.await
+            .map_err(|e| anyhow!("Refined read task panicked: {}",e))??;
+        Ok(())
+    }));
+    let nonhost_stream=ReceiverStream::new(nonhost_rx);
 
     let (
         mapped_contigs_rx,
@@ -12057,13 +12103,9 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         unique_unidentified_rx,
         mut annot_tasks,
         mut annot_rxs,
-    ) = generate_annotated_fasta(
-        config.clone(),
-        nonhost_stream,
-        duplicate_clusters.clone(),
-        nt_refined_map,
-        nr_refined_map,
-        annot_concurrency,
+    ) = generate_refined_annotated_fasta_with_identity(
+        config.clone(), nonhost_stream, duplicate_clusters.clone(),
+        nt_refined_map, nr_refined_map, paired,
     )
         .await
         .map_err(|e| {
@@ -12103,6 +12145,10 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
             .next()
             .ok_or(PipelineError::EmptyStream)?;
 
+
+    let (refined_mapped_file_stream, refined_projection_task) = initial_records_to_fasta(
+        refined_mapped_file_stream, (config.base_buffer_size / 4).max(10_000));
+    cleanup_tasks.push(refined_projection_task);
 
     // Refined unidentified FASTA:
     //   branch 1 -> generate_taxid_fasta
@@ -12171,7 +12217,7 @@ pub async fn run(config: Arc<RunConfig>) -> anyhow::Result<(), PipelineError> {
         taxid_mapped_rx,
         taxid_combined_rx,
         taxid_main_task,
-    ) = generate_taxid_fasta(
+    ) = generate_initial_taxid_fasta(
         config.clone(),
         ReceiverStream::new(refined_mapped_taxid_stream),
         ReceiverStream::new(refined_unidentified_taxid_stream),
@@ -13096,8 +13142,9 @@ mod initial_mate_nt_join_tests {
         nt.insert("x/2".into(), "nt2".into());
         nt.insert("y/2".into(), "ntY2".into());
         let mut nr = AHashMap::new();
-        nr.insert("x".into(), "nrX".into());
-        nr.insert("y/1".into(), "must_not_match".into());
+        nr.insert("x/1".into(), "nrX1".into());
+        nr.insert("x/2".into(), "nrX2".into());
+        nr.insert("y/2".into(), "nrY2".into());
         let (mapped, unid, tasks, done) = generate_initial_annotation_stream(
             config, ReceiverStream::new(rx), nt, nr, true,
         ).await?;
@@ -13106,9 +13153,9 @@ mod initial_mate_nt_join_tests {
         for rx in done { rx.await??; }
         producer.await?;
         assert_eq!(mapped, vec![
-            ("NR:nrX:NT:nt1:x".into(), b"AC".to_vec()),
-            ("NR:nrX:NT:nt2:x".into(), b"GT".to_vec()),
-            ("NR::NT:ntY2:y".into(), b"TT".to_vec()),
+            ("NR:nrX1:NT:nt1:x".into(), b"AC".to_vec()),
+            ("NR:nrX2:NT:nt2:x".into(), b"GT".to_vec()),
+            ("NR:nrY2:NT:ntY2:y".into(), b"TT".to_vec()),
         ]);
         assert_eq!(unid, vec![("y".into(), b"AA".to_vec())]);
         Ok(())
@@ -13157,16 +13204,16 @@ mod initial_mate_nt_join_tests {
     async fn initial_identity_keys_are_explicit_and_headers_unchanged() -> Result<()> {
         for (paired, input, expected) in [
             (true, "@x\nAC\n+\nII\n@x\nAC\n+\nII\n", vec![
-                ("NR:nr:NT:one:x", "x/1", "x"),
-                ("NR:nr:NT:two:x", "x/2", "x"),
+                ("NR:nr1:NT:one:x", "x/1", "x/1"),
+                ("NR:nr2:NT:two:x", "x/2", "x/2"),
             ]),
             (true, "@e\nAC\n+\nII\n@e\nAC\n+\nII\n", vec![
-                ("NR:nr:NT:exact:e", "e", "e"),
-                ("NR:nr:NT:exact:e", "e", "e"),
+                ("NR::NT:exact:e", "e", "e/1"),
+                ("NR::NT:exact:e", "e", "e/2"),
             ]),
             (true, "@x/1\nAC\n+\nII\n@x/2\nAC\n+\nII\n", vec![
-                ("NR::NT:one:x/1", "x/1", "x/1"),
-                ("NR::NT:two:x/2", "x/2", "x/2"),
+                ("NR:nr1:NT:one:x/1", "x/1", "x/1"),
+                ("NR:nr2:NT:two:x/2", "x/2", "x/2"),
             ]),
             (false, "@x\nAC\n+\nII\n", vec![("NR:nr:NT::x", "x", "x")]),
         ] {
@@ -13178,7 +13225,7 @@ mod initial_mate_nt_join_tests {
                 ("e".to_owned(),"exact".to_owned()), ("e/1".to_owned(),"wrong".to_owned()),
                 ("e/2".to_owned(),"wrong".to_owned()),
             ]);
-            let nr=AHashMap::from_iter([("x".to_owned(),"nr".to_owned()),("e".to_owned(),"nr".to_owned())]);
+            let nr=AHashMap::from_iter([("x".to_owned(),"nr".to_owned()),("e".to_owned(),"nr".to_owned()), ("x/1".to_owned(),"nr1".to_owned()), ("x/2".to_owned(),"nr2".to_owned())]);
             let (mut mapped,unid,tasks,done)=generate_initial_annotation_stream_with_identity(
                 create_test_run_config(),ReceiverStream::new(rx),nt,nr,paired).await?;
             let unid_task=tokio::spawn(collect(unid));
@@ -13194,4 +13241,404 @@ mod initial_mate_nt_join_tests {
         Ok(())
     }
 
+    #[test]
+    fn nr_own_mate_key_is_strict_and_single_end_is_exact() -> Result<()> {
+        assert_eq!(initial_nr_read_key("x", Some(1))?, "x/1");
+        assert_eq!(initial_nr_read_key("x", Some(2))?, "x/2");
+        assert_eq!(initial_nr_read_key("x/1", Some(1))?, "x/1");
+        assert_eq!(initial_nr_read_key("x", None)?, "x");
+        assert_eq!(initial_nr_read_key("x/2", None)?, "x/2");
+        assert!(initial_nr_read_key("x/2", Some(1)).is_err());
+        assert!(initial_nr_read_key("x/1/1", Some(1)).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nr_only_one_mate_maps_without_borrowing_fragment_or_other_mate() -> Result<()> {
+        let (tx,rx)=mpsc::channel(1);
+        tx.send(ParseOutput::Bytes(Bytes::from_static(b"@x\nAC\n+\nII\n@x\nGT\n+\nII\n"))).await?;
+        drop(tx);
+        let nr=AHashMap::from_iter([
+            ("x/2".to_owned(),"R2_ACC".to_owned()),
+            ("x".to_owned(),"AMBIGUOUS_FRAGMENT".to_owned()),
+        ]);
+        let (mut mapped,unid,tasks,done)=generate_initial_annotation_stream_with_identity(
+            create_test_run_config(),ReceiverStream::new(rx),AHashMap::new(),nr,true).await?;
+        let unid_task=tokio::spawn(collect(unid));
+        let item=mapped.recv().await.expect("R2 must map");
+        assert_eq!(item.record.id(),"NR:R2_ACC:NT::x");
+        assert_eq!(item.record.seq().as_ref(),b"GT");
+        assert_eq!(item.nr_read_id,"x/2");
+        assert!(mapped.recv().await.is_none());
+        assert_eq!(unid_task.await?,vec![("x".to_owned(),b"AC".to_vec())]);
+        for task in tasks {task.await??;} for rx in done {rx.await??;}
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refined_both_mates_keep_distinct_keys_and_reach_taxid_output() -> Result<()> {
+        let config=create_test_run_config();
+        let (tx,rx)=mpsc::channel(1);
+        tx.send(ParseOutput::Bytes(Bytes::from_static(b"@x\nAC\n+\nII\n@x\nGT\n+\nHH\n"))).await?;
+        drop(tx);
+        let clusters=Arc::new(DashMap::new());
+        clusters.insert("x".into(),ClusterInfo{size:3,members:vec!["x".into()]});
+        let nt=AHashMap::from_iter([("x/1".into(),"NT1".into())]);
+        let nr=AHashMap::from_iter([("x/2".into(),"NR2".into())]);
+        let (mut mapped,unid,unique,tasks,done)=generate_refined_annotated_fasta_with_identity(
+            config.clone(),ReceiverStream::new(rx),clusters,nt,nr,true).await?;
+        let unid_task=tokio::spawn(collect(unid)); let unique_task=tokio::spawn(collect(unique));
+        let mut items=Vec::new(); while let Some(item)=mapped.recv().await {items.push(item);}
+        assert_eq!(items.len(),2);
+        assert_eq!(items[0].record.id(),"NR::NT:NT1:x");
+        assert_eq!(items[1].record.id(),"NR:NR2:NT::x");
+        assert_eq!(items[0].record.seq().as_ref(),b"AC");
+        assert_eq!(items[1].record.seq().as_ref(),b"GT");
+        assert_eq!((&items[0].nt_read_id,&items[0].nr_read_id),(&"x/1".to_owned(),&"x/1".to_owned()));
+        assert_eq!((&items[1].nt_read_id,&items[1].nr_read_id),(&"x/2".to_owned(),&"x/2".to_owned()));
+        assert!(unid_task.await?.is_empty()); assert!(unique_task.await?.is_empty());
+        for task in tasks {task.await??;} for rx in done {rx.await??;}
+        let (mapped_tx,mapped_rx)=mpsc::channel(2);
+        for item in items {mapped_tx.send(item).await?;} drop(mapped_tx);
+        let (utx,urx)=mpsc::channel(1);drop(utx);
+        let (ntx,nrx)=mpsc::channel(1);let (rtx,rrx)=mpsc::channel(1);
+        ntx.send(Arc::new(AHashMap::from_iter([("x/1".into(),(11,1))]))).await?;drop(ntx);
+        rtx.send(Arc::new(AHashMap::from_iter([("x/2".into(),(22,1))]))).await?;drop(rtx);
+        let lineage=Arc::new(AHashMap::from_iter([(11,[11,111,1111]),(22,[22,222,2222])]));
+        let (mapped,combined,task)=generate_initial_taxid_fasta(config,ReceiverStream::new(mapped_rx),
+            ReceiverStream::new(urx),nrx,rrx,lineage).await?;
+        let (mapped,combined)=tokio::join!(collect(mapped),collect(combined));task.await??;
+        assert_eq!(mapped.len(),2);assert_eq!(combined.len(),2);
+        let r1=mapped.iter().find(|(_,seq)| seq==b"AC").unwrap();
+        let r2=mapped.iter().find(|(_,seq)| seq==b"GT").unwrap();
+        assert!(r1.0.contains("species_nt:11:"));assert!(!r1.0.contains("species_nr:22:"));
+        assert!(r2.0.contains("species_nr:22:"));assert!(!r2.0.contains("species_nt:11:"));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn refined_unidentified_mates_expand_independently() -> Result<()> {
+        let (tx,rx)=mpsc::channel(1);
+        tx.send(ParseOutput::Bytes(Bytes::from_static(b"@x/1\nAC\n+\nII\n@x/2\nGT\n+\nII\n"))).await?;drop(tx);
+        let c=Arc::new(DashMap::new());c.insert("x".into(),ClusterInfo{size:3,members:vec!["x".into()]});
+        let (mut mapped,unid,unique,tasks,done)=generate_refined_annotated_fasta_with_identity(
+            create_test_run_config(),ReceiverStream::new(rx),c,AHashMap::new(),AHashMap::new(),true).await?;
+        let (unid,unique)=tokio::join!(collect(unid),collect(unique));assert!(mapped.recv().await.is_none());
+        assert_eq!(unique.len(),2);assert_eq!(unid.len(),6);
+        assert_eq!(unid.iter().filter(|(id,seq)|id=="x/1" && seq==b"AC").count(),3);
+        assert_eq!(unid.iter().filter(|(id,seq)|id=="x/2" && seq==b"GT").count(),3);
+        for task in tasks {task.await??;}for rx in done {rx.await??;}Ok(())
+    }
+    #[tokio::test]
+    async fn refined_rejects_ambiguous_paired_hit_map() -> Result<()> {
+        let (tx,rx)=mpsc::channel(1);drop(tx);
+        let result=generate_refined_annotated_fasta_with_identity(create_test_run_config(),
+            ReceiverStream::new(rx),Arc::new(DashMap::new()),
+            AHashMap::from_iter([("x".into(),"ambiguous".into())]),AHashMap::new(),true).await;
+        assert!(result.is_err());Ok(())
+    }
+
+    // Real production consumers, not a second implementation of their rules.
+    async fn integration_bytes(rows: Vec<String>) -> ReceiverStream<ParseOutput> {
+        let (tx,rx)=mpsc::channel(rows.len().max(1));
+        for row in rows {tx.send(ParseOutput::Bytes(Bytes::from(row))).await.unwrap();}
+        drop(tx);ReceiverStream::new(rx)
+    }
+
+    #[tokio::test]
+    async fn integration_nr_merge_call_hits_and_refined_weights() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let row=|q:&str,a:&str,score:u64|format!("{}\t{}\t99\t30\t0\t0\t1\t30\t1\t30\t1e-9\t{}\n",q,a,score);
+        let r1=dir.path().join("r1.m8");let r2=dir.path().join("r2.m8");
+        // Opposite winners. If mate provenance collapses, only one query survives.
+        tokio::fs::write(&r1,format!("{}{}",row("x","A",100),row("x","B",40))).await?;
+        tokio::fs::write(&r2,format!("{}{}",row("x","A",30),row("x","B",90))).await?;
+        let merged=dir.path().join("merged.m8");let mut file=TokioFile::create(&merged).await?;
+        crate::utils::align::append_nr_m8_with_source_mate(&r1,&mut file,Some(1)).await?;
+        crate::utils::align::append_nr_m8_with_source_mate(&r2,&mut file,Some(2)).await?;drop(file);
+        let mut rows:Vec<String>=tokio::fs::read_to_string(&merged).await?.lines().map(|x|format!("{}\n",x)).collect();
+        rows.sort(); // caller requires query-grouped input; no external aligner needed.
+        let mut builder=fst::MapBuilder::memory();builder.insert("A",11)?;builder.insert("B",22)?;
+        let acc=Arc::new(fst::Map::new(builder.into_inner()?)?);
+        let lineage=Arc::new(AHashMap::from_iter([(11,[11,111,1111]),(22,[22,222,2222])]));
+        let keep=Arc::new(|_:&[i32]|true);
+        let mut config=(*create_test_run_config()).clone();config.base_buffer_size=16;
+        config.out_dir=dir.path().to_path_buf();let config=Arc::new(config);
+        let (mut pairs,tasks,done)=call_hits_m8(config,integration_bytes(rows).await,
+            dir.path().join("sample"),lineage.clone(),acc,keep.clone(),0,2,"nr_integration".into()).await?;
+        let mut selected=AHashMap::new();let mut m8=Vec::new();let mut hits=Vec::new();
+        while let Some(pair)=pairs.next().await {
+            let text=std::str::from_utf8(&pair.dedup)?;
+            let fields:Vec<_>=text.trim_end().split('\t').collect();
+            selected.insert(fields[0].to_owned(),fields[1].to_owned());
+            m8.push(String::from_utf8(pair.dedup)?);hits.push(String::from_utf8(pair.summary)?);
+        }
+        for task in tasks {task.await??;}for rx in done {rx.await??;}
+        assert_eq!(selected.len(),2);assert_eq!(selected["x/1"],"A");assert_eq!(selected["x/2"],"B");
+        let clusters=Arc::new(DashMap::new());clusters.insert("x".into(),ClusterInfo{size:7,members:vec!["x".into()]});
+        let (tx,mut rx)=mpsc::unbounded_channel();
+        crate::utils::blast::generate_short_read_refined_taxon_counts(
+            integration_bytes(m8).await,integration_bytes(hits).await,"NR",lineage,keep,clusters,tx,1,16).await?;
+        let mut species=AHashMap::new();while let Some(item)=rx.recv().await {
+            let ParseOutput::Bytes(bytes)=item else {panic!("expected JSON bytes")};
+            let value:serde_json::Value=serde_json::from_slice(&bytes)?;
+            if value["tax_level"]==1 {species.insert(value["tax_id"].as_i64().unwrap(),value);}
+        }
+        assert_eq!(species.len(),2);
+        for taxid in [11,22] {assert_eq!(species[&taxid]["unique_count"],1);assert_eq!(species[&taxid]["nonunique_count"],7);}
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires samtools on PATH; run explicitly"]
+    async fn integration_encoded_bam_reader_counts_both_mates() -> Result<()> {
+        let dir=tempfile::tempdir()?;let sam=dir.path().join("reads.sam");let bam=dir.path().join("reads.bam");
+        let text="@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:A\tLN:100\n@SQ\tSN:B\tLN:100\nx\t65\tA\t1\t60\t4M\tB\t1\t0\tACGT\tIIII\nx\t129\tB\t1\t60\t4M\tA\t1\t0\tTGCA\tIIII\ny\t73\tA\t10\t60\t4M\t=\t10\t0\tACGT\tIIII\ny\t133\tA\t10\t0\t*\t=\t10\t0\tTGCA\tIIII\n";
+        tokio::fs::write(&sam,text).await?;
+        let result=Command::new("samtools").args(["view","-b","-o"]).arg(&bam).arg(&sam).output().await?;
+        anyhow::ensure!(result.status.success(),"samtools failed: {}",String::from_utf8_lossy(&result.stderr));
+        let bytes=tokio::fs::read(&bam).await?;let (tx,rx)=mpsc::channel(1);
+        let producer=tokio::spawn(async move {for chunk in bytes.chunks(13) {tx.send(ParseOutput::Bytes(Bytes::copy_from_slice(chunk))).await.map_err(|_|anyhow!("BAM receiver closed"))?;}Ok::<(),anyhow::Error>(())});
+        let clusters=Arc::new(DashMap::new());
+        for (id,size) in [("x",7),("y",3)] {clusters.insert(id.into(),ClusterInfo{size,members:vec![id.into()]});}
+        let (map,weighted,unique)=generate_short_read_info_from_bam_stream(rx,&clusters,1).await?;producer.await??;
+        assert_eq!(map.len(),3);assert_eq!(map["x/1"],"A");assert_eq!(map["x/2"],"B");assert_eq!(map["y/1"],"A");assert!(!map.contains_key("y/2"));
+        assert_eq!(weighted["A"],10);assert_eq!(weighted["B"],7);assert_eq!(unique["A"],2);assert_eq!(unique["B"],1);Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires AUDIT_BAM, AUDIT_CLUSTERS and AUDIT_OUTPUT; saved-data replay"]
+    async fn integration_saved_bam_production_replay() -> Result<()> {
+        let bam=PathBuf::from(std::env::var("AUDIT_BAM")?);
+        let cluster_path=PathBuf::from(std::env::var("AUDIT_CLUSTERS")?);
+        let output=PathBuf::from(std::env::var("AUDIT_OUTPUT")?);
+        anyhow::ensure!(!output.exists(),"Audit output already exists: {}",output.display());
+        let clusters=Arc::new(DashMap::new());
+        let mut lines=TokioBufReader::new(TokioFile::open(cluster_path).await?).lines();
+        let header=lines.next_line().await?.ok_or_else(||anyhow!("Empty cluster metadata file"))?;
+        anyhow::ensure!(header == "representative read id\tcluster size",
+            "Unexpected cluster metadata header: {:?}",header);
+        let mut line_number=1u64;
+        while let Some(line)=lines.next_line().await? {
+            line_number+=1;
+            let fields:Vec<_>=line.split('\t').collect();
+            anyhow::ensure!(fields.len()==2,"Malformed cluster row {}",line_number);
+            let id=fields[0];
+            anyhow::ensure!(!id.is_empty() && !id.chars().any(char::is_whitespace),
+                "Invalid cluster ID at row {}",line_number);
+            let size:u64=fields[1].parse().map_err(|e|anyhow!("Invalid cluster size at row {}: {}",line_number,e))?;
+            anyhow::ensure!(size>0,"Zero cluster size at row {}",line_number);
+            anyhow::ensure!(clusters.insert(id.into(),ClusterInfo{size,members:Vec::new()}).is_none(),"Duplicate cluster ID {}",id);
+        }
+        let (tx,rx)=mpsc::channel(8);
+        let producer=tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut file=TokioFile::open(bam).await?;let mut buffer=vec![0u8;1024*1024];
+            loop {let n=file.read(&mut buffer).await?;if n==0 {break;}
+                tx.send(ParseOutput::Bytes(Bytes::copy_from_slice(&buffer[..n]))).await.map_err(|_|anyhow!("Saved BAM receiver closed"))?;}
+            Ok::<(),anyhow::Error>(())
+        });
+        let (map,weighted,unique)=generate_short_read_info_from_bam_stream(rx,&clusters,4).await?;
+        producer.await??;
+        let mut writer=std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(output)?);
+        serde_json::to_writer(&mut writer,&serde_json::json!({"read2contig":map,"weighted":weighted,"unique":unique}))?;
+        writer.flush()?;Ok(())
+    }
+
+
+    /// Synthetic mate-preserved NR calls through production summarization,
+    /// contig reassignment, artifact rewriting and duplicate-weighted counting.
+    #[tokio::test]
+    async fn integration_nr_existing_hit_refinement() -> Result<()> {
+        let config = create_test_run_config();
+        let row = |q: &str, a: &str| format!(
+            "{}\t{}\t99\t30\t0\t0\t1\t30\t1\t30\t1e-9\t100\n", q, a);
+        let originals = vec![
+            ("x/1", "OLD1", 11, 111, 1111),
+            ("x/2", "OLD2", 22, 222, 2222),
+            ("y/1", "OLD1", 11, 111, 1111),
+        ];
+        let clusters = Arc::new(DashMap::new());
+        for (id, size) in [("x", 7), ("y", 3)] {
+            clusters.insert(id.into(), ClusterInfo { size, members: vec![id.into()] });
+        }
+        let mut original_m8 = Vec::new();
+        let mut original_hits = Vec::new();
+        let (tx, rx) = mpsc::channel(8);
+        for (i, (id, acc, sp, gn, fm)) in originals.iter().enumerate() {
+            let m8 = row(id, acc);
+            let summary = format!("{}\t1\t{}\t{}\t{}\t{}\t{}\n", id, sp, acc, sp, gn, fm);
+            tx.send(ReducedRead { seq: i as u64 + 1, dedup: m8.as_bytes().to_vec(),
+                summary: summary.as_bytes().to_vec(), accession: acc.to_string() }).await?;
+            original_m8.push(m8); original_hits.push(summary);
+        }
+        drop(tx);
+        let (dict, mut accessions, _, n) = summarize_hits(
+            config.clone(), ReceiverStream::new(rx), clusters.clone(), 1).await?;
+        assert_eq!(n, 3);
+        assert_eq!(dict.len(), 3);
+        assert_eq!(dict["x/1"].species_taxid, 11);
+        assert_eq!(dict["x/2"].species_taxid, 22);
+        accessions.insert("NEW".into(), AccessionHit {
+            taxid: 33, genus_taxid: 333, family_taxid: 3333, count: 0 });
+        let dict = Arc::new(Mutex::new(dict));
+        // x/1 updates; its opposite mate remains untouched. y/2 is a genuine addition.
+        let mapping = Arc::new(HashMap::from([
+            ("x/1".to_string(), "contig".to_string()),
+            ("y/2".to_string(), "contig".to_string()),
+        ]));
+        let lineage = Arc::new(AHashMap::from_iter([
+            (11, [11,111,1111]), (22, [22,222,2222]), (33, [33,333,3333]),
+        ]));
+        let keep = Arc::new(|_: &[i32]| true);
+        let (lt, lr) = mpsc::channel(8);
+        let (bt, br) = mpsc::channel(8);
+        let (ut, ur) = mpsc::channel(8);
+        let (at, ar) = mpsc::channel(8);
+        update_read_dict(config.clone(), mapping,
+            integration_bytes(vec![row("contig", "NEW")]).await,
+            dict.clone(), lineage.clone(), Arc::new(accessions), keep.clone(),
+            "nr", lt, bt, ut, at).await?;
+        let (updates, _) = collect_line_map(ReceiverStream::new(ur)).await?;
+        let (adds, _) = collect_line_map(ReceiverStream::new(ar)).await?;
+        let (blast, _) = collect_line_map(ReceiverStream::new(br)).await?;
+        let (lin, _) = collect_line_map(ReceiverStream::new(lr)).await?;
+        assert_eq!(updates.len(), 1); assert!(updates.contains_key("x/1"));
+        assert_eq!(adds.len(), 1); assert!(adds.contains_key("y/2"));
+        assert_eq!(blast.len(), 2);
+        assert_eq!(lin.len(), 1);
+        assert_eq!(std::str::from_utf8(&lin["contig"])?.trim_end(), "contig\t33\t333\t3333");
+        {
+            let d = dict.lock().unwrap();
+            assert_eq!(d.len(), 4);
+            assert!(d["x/1"].from_assembly);
+            assert_eq!(d["x/1"].contig_species_taxid, 33);
+            assert_eq!(d["x/1"].accession_id, "OLD1"); // original evidence retained
+            assert!(!d["x/2"].from_assembly);
+            assert_eq!(d["x/2"].accession_id, "OLD2");
+            assert!(!d["y/1"].from_assembly);
+            assert_eq!(d["y/2"].accession_id, "NEW");
+            assert_eq!(d["y/2"].source_count_type.as_deref(), Some("NR"));
+        }
+        // These streams are consumed in lockstep. Independent hash-map
+        // iteration orders do not preserve the M8/summary pairing contract.
+        let strings = |m: AHashMap<String, Bytes>| -> Vec<String> {
+            let mut rows: Vec<_> = m.into_iter().collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows.into_iter()
+                .map(|(_, bytes)| String::from_utf8(bytes.to_vec()).unwrap())
+                .collect()
+        };
+        let (mt, mr) = mpsc::channel(8);
+        let (ht, hr) = mpsc::channel(8);
+        generate_m8_and_hit_summary(config,
+            integration_bytes(strings(updates)).await, integration_bytes(strings(adds)).await,
+            integration_bytes(strings(blast)).await, integration_bytes(original_hits.clone()).await,
+            integration_bytes(original_m8.clone()).await, mt, ht).await?;
+        let (m8, _) = collect_line_map(ReceiverStream::new(mr)).await?;
+        let (hits, _) = collect_line_map(ReceiverStream::new(hr)).await?;
+        assert_eq!(m8.len(), 4); assert_eq!(hits.len(), 4);
+        for (id, acc) in [("x/1","NEW"),("x/2","OLD2"),("y/1","OLD1"),("y/2","NEW")] {
+            assert_eq!(std::str::from_utf8(&m8[id])?.split('\t').nth(1), Some(acc));
+        }
+        assert_eq!(hits["x/2"].as_ref(), original_hits[1].as_bytes());
+        assert_eq!(hits["y/1"].as_ref(), original_hits[2].as_bytes());
+        assert_eq!(m8["x/2"].as_ref(), original_m8[1].as_bytes());
+        assert_eq!(m8["y/1"].as_ref(), original_m8[2].as_bytes());
+        for id in ["x/1", "y/2"] {
+            let f: Vec<_> = std::str::from_utf8(&hits[id])?.trim_end().split('\t').collect();
+            assert_eq!(f.len(), 12);
+            assert_eq!(&f[7..], &["contig","NEW","33","333","3333"]);
+        }
+        let (ct, mut cr) = mpsc::unbounded_channel();
+        crate::utils::blast::generate_short_read_refined_taxon_counts(
+            integration_bytes(strings(m8)).await, integration_bytes(strings(hits)).await,
+            "NR", lineage, keep, clusters, ct, 1, 16).await?;
+        let mut species = AHashMap::new();
+        while let Some(item) = cr.recv().await {
+            let bytes = item.to_bytes()?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if v["tax_level"] == 1 { species.insert(v["tax_id"].as_i64().unwrap(), v); }
+        }
+        assert_eq!(species.len(), 3);
+        for (taxid, unique, weighted) in [(11,1,3),(22,1,7),(33,2,10)] {
+            assert_eq!(species[&taxid]["unique_count"], unique);
+            assert_eq!(species[&taxid]["nonunique_count"], weighted);
+        }
+        Ok(())
+    }
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/short_read_refinement_audit_tests.rs"));
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/merged_nt_nr_audit_tests.rs"));
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/final_artifact_audit_tests.rs"));
+
+}
+
+
+#[cfg(test)]
+mod short_read_assembly_mate_tests {
+    use super::*;
+    fn clusters() -> DashMap<String,ClusterInfo> {
+        let c=DashMap::new();
+        c.insert("x".into(),ClusterInfo{size:7,members:vec!["x".into()]}); c
+    }
+    #[test]
+    fn mates_on_different_contigs_both_survive_with_fragment_weight() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",65,Some("A"),&c)?; a.observe("x",129,Some("B"),&c)?;
+        let (m,w,u)=a.finish(1);
+        assert_eq!(m["x/1"],"A"); assert_eq!(m["x/2"],"B");
+        assert_eq!(w["A"],7); assert_eq!(w["B"],7);
+        assert_eq!(u["A"],1); assert_eq!(u["B"],1); Ok(())
+    }
+    #[test]
+    fn same_contig_counts_two_reads_not_one_fragment() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",99,Some("A"),&c)?; a.observe("x",147,Some("A"),&c)?;
+        let (m,w,u)=a.finish(2); assert_eq!(m.len(),2);
+        assert_eq!(w["A"],14); assert_eq!(u["A"],2); Ok(())
+    }
+    #[test]
+    fn unmapped_mate_does_not_inherit_rname_and_nonprimary_is_ignored() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",65|0x100,Some("WRONG"),&c)?;
+        a.observe("x",65|0x800,Some("WRONG"),&c)?;
+        a.observe("x",73,Some("A"),&c)?;
+        a.observe("x",133,Some("A"),&c)?;
+        let (m,w,_)=a.finish(1); assert_eq!(m.len(),1);
+        assert!(!m.contains_key("x/2")); assert_eq!(w["A"],7); Ok(())
+    }
+    #[test]
+    fn threshold_filters_stats_not_assignment_map() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        a.observe("x",65,Some("A"),&c)?;
+        let (m,w,u)=a.finish(4); assert_eq!(m.len(),1);
+        assert!(w.is_empty() && u.is_empty()); Ok(())
+    }
+    #[test]
+    fn invalid_identity_duplicate_primary_and_missing_metadata_fail() -> Result<()> {
+        let c=clusters(); let mut a=ShortReadAssemblyAssignments::default();
+        assert!(short_read_primary_identity("x",1).is_err());
+        assert!(short_read_primary_identity("x",1|64|128).is_err());
+        assert!(short_read_primary_identity("x/2",65).is_err());
+        assert_eq!(short_read_primary_identity("x/1",65)?,Some("x/1".into()));
+        assert_eq!(short_read_primary_identity("x",0)?,Some("x".into()));
+        a.observe("x",65,Some("A"),&c)?;
+        assert!(a.observe("x",65,Some("A"),&c).is_err());
+        assert!(short_read_cluster_weight(&c,"missing/1").is_err());
+        assert_eq!(short_read_cluster_weight(&c,"x/2")?,7); Ok(())
+    }
+}
+
+#[cfg(test)]
+mod durable_assembly_bam_tests {
+    use super::*;
+    #[tokio::test]
+    async fn failure_artifact_is_valid_empty_bam() -> Result<()> {
+        let mut reader = BamAsyncReader::new(EMPTY_ASSEMBLY_BAM);
+        let header = reader.read_header().await?;
+        assert!(header.reference_sequences().is_empty());
+        let mut record = Record::default();
+        assert_eq!(reader.read_record(&mut record).await?, 0);
+        Ok(())
+    }
 }
