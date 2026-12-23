@@ -161,7 +161,7 @@ lazy_static! {
         m.insert(MM2_PLUS_TAG, ToolVersion::new(1, 3, 0));
         m.insert(KRAKEN2_TAG, ToolVersion::new(2, 1, 0));
         m.insert(PIGZ_TAG, ToolVersion::new(2, 5, 0));
-        m.insert(FASTP_TAG, ToolVersion::new(1, 0, 0));
+        m.insert(FASTP_TAG, ToolVersion::new(0, 23, 2));
         m.insert(MAFFT_TAG, ToolVersion::new(7, 5, 0));
         m.insert(QUAST_TAG, ToolVersion::new(5, 2, 0));
         m.insert(SEQKIT_TAG, ToolVersion::new(2, 10, 0));
