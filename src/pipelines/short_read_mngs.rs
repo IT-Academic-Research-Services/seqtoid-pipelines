@@ -1673,8 +1673,10 @@ async fn fastp_qc(
         .option("--qualified_quality_phred", "17")
         .option("--unqualified_percent_limit", "15")
         .option("--n_base_limit", "15")
+        // Phase 1 uses the mlin fastp fork's built-in sDUST filter.
+        // Requires the custom executable; upstream fastp does not support this flag.
+        .flag("--sdust_complexity_filter")
         .option("--complexity_threshold", "60");
-    // .flag("--sdust_complexity_filter");
 
     if let Some(adapter_fasta) = &config.args.adapter_fasta {
         let cwd = std::env::current_dir()?;
